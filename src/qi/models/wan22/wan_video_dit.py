@@ -7,6 +7,8 @@ from einops import rearrange
 from .helpers.gradient import gradient_checkpoint_forward
 
 from qi.utils.logging_config import get_logger
+from qi.quantization.modules import WeightOnlyLinear
+from qi.quantization.backends.int8_w8a8_ops import Int8W8A8Backend
 
 logger = get_logger(__name__)
 
@@ -186,9 +188,27 @@ class SelfAttention(nn.Module):
         # self.attn = AttentionModule(self.num_heads)
 
     def forward(self, x, freqs, self_attn_mask: Optional[torch.Tensor] = None):
-        q = self.norm_q(self.q(x))
-        k = self.norm_k(self.k(x))
-        v = self.v(x)
+        # Use fused QKV path when all projections share the same INT8 backend
+        # and are WeightOnlyLinear instances — quantize x once instead of 3×.
+        if (
+            isinstance(self.q, WeightOnlyLinear)
+            and isinstance(self.k, WeightOnlyLinear)
+            and isinstance(self.v, WeightOnlyLinear)
+            and isinstance(self.q.backend, Int8W8A8Backend)
+            and self.q.backend is self.k.backend is self.v.backend
+        ):
+            q_raw, k_raw, v = self.q.backend.fused_qkv_linear(
+                x,
+                qw_q=self.q.qweight, qw_k=self.k.qweight, qw_v=self.v.qweight,
+                ws_q=self.q.scales, ws_k=self.k.scales, ws_v=self.v.scales,
+                bias_q=self.q.bias, bias_k=self.k.bias, bias_v=self.v.bias,
+            )
+            q = self.norm_q(q_raw)
+            k = self.norm_k(k_raw)
+        else:
+            q = self.norm_q(self.q(x))
+            k = self.norm_k(self.k(x))
+            v = self.v(x)
         q = rope_apply(q, freqs, self.num_heads)
         k = rope_apply(k, freqs, self.num_heads)
         x = flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=self_attn_mask)

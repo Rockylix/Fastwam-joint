@@ -163,9 +163,30 @@ class MoT(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(block, t_mod)
         attn_input = modulate(block.norm1(x), shift_msa, scale_msa)
 
-        q = block.self_attn.norm_q(block.self_attn.q(attn_input))
-        k = block.self_attn.norm_k(block.self_attn.k(attn_input))
-        v = block.self_attn.v(attn_input)
+        # Fused QKV: quantize attn_input once, then run 3 GEMMs.
+        # This eliminates 2 redundant quantize kernels per layer per step.
+        sa = block.self_attn
+        from qi.quantization.modules import WeightOnlyLinear
+        from qi.quantization.backends.int8_w8a8_ops import Int8W8A8Backend
+        if (
+            isinstance(sa.q, WeightOnlyLinear)
+            and isinstance(sa.k, WeightOnlyLinear)
+            and isinstance(sa.v, WeightOnlyLinear)
+            and isinstance(sa.q.backend, Int8W8A8Backend)
+            and sa.q.backend is sa.k.backend is sa.v.backend
+        ):
+            q_raw, k_raw, v = sa.q.backend.fused_qkv_linear(
+                attn_input,
+                qw_q=sa.q.qweight, qw_k=sa.k.qweight, qw_v=sa.v.qweight,
+                ws_q=sa.q.scales, ws_k=sa.k.scales, ws_v=sa.v.scales,
+                bias_q=sa.q.bias, bias_k=sa.k.bias, bias_v=sa.v.bias,
+            )
+            q = sa.norm_q(q_raw)
+            k = sa.norm_k(k_raw)
+        else:
+            q = sa.norm_q(sa.q(attn_input))
+            k = sa.norm_k(sa.k(attn_input))
+            v = sa.v(attn_input)
 
         q = rope_apply(q, freqs, block.num_heads)
         k = rope_apply(k, freqs, block.num_heads)

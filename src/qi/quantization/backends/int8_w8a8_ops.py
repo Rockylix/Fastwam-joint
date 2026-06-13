@@ -176,3 +176,83 @@ class Int8W8A8Backend:
         out = self._custom_linear(x_2d, qweight_2d, weight_scales, bias_kernel)
 
         return out.reshape(*x.shape[:-1], out_features).to(out_dtype)
+
+    def fused_qkv_linear(
+        self,
+        x: torch.Tensor,
+        qw_q: torch.Tensor,
+        qw_k: torch.Tensor,
+        qw_v: torch.Tensor,
+        ws_q: torch.Tensor,
+        ws_k: torch.Tensor,
+        ws_v: torch.Tensor,
+        bias_q: torch.Tensor | None = None,
+        bias_k: torch.Tensor | None = None,
+        bias_v: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize x once, then run 3 separate GEMMs for Q, K, V projections.
+
+        This eliminates 2 redundant quantize kernels compared to calling linear()
+        three times when the same input tensor is shared across Q/K/V.
+        """
+        if self._ops is None or self._custom_linear is None:
+            raise Int8W8A8Unavailable("Qi INT8 W8A8 kernels are not available.")
+
+        device = x.device
+        x_2d = x.reshape(-1, x.shape[-1]).to(dtype=torch.bfloat16).contiguous()
+        M, K = x_2d.shape
+
+        # Quantize x once
+        # pybind11 module expects raw CUDA stream handle (uintptr_t); 0 = default stream.
+        stream_ptr = torch.cuda.current_stream(device).native_handle
+        workspace = self._get_quant_workspace(device=device, m=M, k=K, stream=0)
+        x_int8, act_scales = workspace
+        self._ops.quantize_int8_rowwise(
+            x_2d.data_ptr(),
+            x_int8.data_ptr(),
+            act_scales.data_ptr(),
+            M,
+            K,
+            stream_ptr,
+        )
+
+        # Run 3 GEMMs with the same quantized x
+        results = []
+        for qw, ws, bias in [(qw_q, ws_q, bias_q), (qw_k, ws_k, bias_k), (qw_v, ws_v, bias_v)]:
+            N = qw.shape[0]
+            ws_flat = ws.reshape(-1) if ws.dim() == 2 else ws
+            ws_flat = ws_flat.contiguous().float()
+            qw_2d = qw.contiguous()
+
+            out = torch.empty(M, N, dtype=torch.bfloat16, device=device)
+
+            if bias is not None:
+                bias_kernel = bias.reshape(-1).to(device=device, dtype=torch.bfloat16).contiguous()
+                rc = self._ops.cutlass_int8_rowwise_bf16out_bias(
+                    x_int8.data_ptr(),
+                    qw_2d.data_ptr(),
+                    act_scales.data_ptr(),
+                    ws_flat.data_ptr(),
+                    bias_kernel.data_ptr(),
+                    out.data_ptr(),
+                    M, N, K,
+                    stream_ptr,
+                )
+            else:
+                rc = self._ops.cutlass_int8_rowwise_bf16out(
+                    x_int8.data_ptr(),
+                    qw_2d.data_ptr(),
+                    act_scales.data_ptr(),
+                    ws_flat.data_ptr(),
+                    out.data_ptr(),
+                    M, N, K,
+                    stream_ptr,
+                )
+            if rc != 0:
+                raise RuntimeError(f"INT8 W8A8 CUTLASS GEMM failed with status {rc}.")
+            results.append(out)
+
+        q_out = results[0].reshape(*x.shape[:-1], qw_q.shape[0])
+        k_out = results[1].reshape(*x.shape[:-1], qw_k.shape[0])
+        v_out = results[2].reshape(*x.shape[:-1], qw_v.shape[0])
+        return q_out, k_out, v_out
