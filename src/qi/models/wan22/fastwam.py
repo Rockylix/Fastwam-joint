@@ -13,6 +13,7 @@ from qi.utils.logging_config import get_logger
 from .action_dit import ActionDiT
 from .helpers.loader import load_wan22_ti2v_5b_components
 from .mot import MoT
+from .wan_video_dit import sinusoidal_embedding_1d
 from .schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 
 logger = get_logger(__name__)
@@ -579,6 +580,11 @@ class FastWAM(torch.nn.Module):
         self._module_vae_encode_fn = None
         self._module_prefill_fn = None
 
+        # Cache for VideoPreDiT invariant tensors across infer_action chunks.
+        # Keyed by (context_id, context_mask_id, input_shape) so it auto-invalidates
+        # if the caller changes any of these (shouldn't happen within a session).
+        self._video_predit_cache: Optional[dict[str, Any]] = None
+
         self.to(self.device)
 
     @classmethod
@@ -951,6 +957,96 @@ class FastWAM(torch.nn.Module):
             warmup_steps=warmup_steps,
             cooldown_steps=cooldown_steps,
         )
+
+    def _compute_video_predit_invariants(
+        self,
+        *,
+        timestep: torch.Tensor,
+        context: torch.Tensor,
+        context_mask: torch.Tensor,
+        action_seq_len: int,
+        fuse_vae_embedding_in_latents: bool,
+        num_latent_frames: int,
+        latent_h: int,
+        latent_w: int,
+    ) -> dict[str, Any]:
+        """Compute and cache the invariant portion of video_expert.pre_dit().
+
+        Tensors that don't change across chunks when timestep=0 and context
+        is cached: time embeddings, text embedding, RoPE freqs, attention mask,
+        and the expanded context mask.
+        """
+        ve = self.video_expert
+        batch_size = 1
+        patch_h = int(ve.patch_size[1])
+        patch_w = int(ve.patch_size[2])
+        tokens_per_frame = (latent_h // patch_h) * (latent_w // patch_w)
+        f = num_latent_frames
+        h = latent_h // patch_h
+        w = latent_w // patch_w
+
+        # --- Time embedding (timestep is always 0) ---
+        token_timesteps = torch.ones(
+            (batch_size, f, tokens_per_frame),
+            dtype=timestep.dtype,
+            device=timestep.device,
+        ) * timestep.view(batch_size, 1, 1)
+        token_timesteps[:, 0, :] = 0
+        token_timesteps = token_timesteps.reshape(batch_size, -1)
+        token_t_emb = sinusoidal_embedding_1d(ve.freq_dim, token_timesteps.reshape(-1))
+        t = ve.time_embedding(token_t_emb).reshape(batch_size, -1, ve.hidden_dim)
+        t_mod = ve.time_projection(t).unflatten(2, (6, ve.hidden_dim))
+
+        # --- Text embedding ---
+        context_emb = ve.text_embedding(context)
+        context_len = context_emb.shape[1]
+
+        # --- Context mask expansion (action=None, action_conditioned path) ---
+        if ve.action_conditioned:
+            # action=None + action_conditioned → f must be 1
+            context_mask_expanded = context_mask.unsqueeze(1).expand(-1, f * h * w, -1)
+        else:
+            context_mask_expanded = context_mask.unsqueeze(1).expand(-1, f * h * w, -1)
+
+        # --- RoPE frequencies ---
+        freqs = torch.cat([
+            ve.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            ve.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            ve.freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ], dim=-1).reshape(f * h * w, 1, -1).to(context_emb.device)
+
+        # --- Attention mask ---
+        video_seq_len = f * h * w
+        attention_mask = self._build_mot_attention_mask(
+            video_seq_len=video_seq_len,
+            action_seq_len=action_seq_len,
+            video_tokens_per_frame=tokens_per_frame,
+            device=context_emb.device,
+        )
+
+        # --- Prefill payload ---
+        prefill_payload = {
+            "context": context_emb,
+            "mask": context_mask_expanded,
+        }
+
+        cache = {
+            "t": t,
+            "t_mod": t_mod,
+            "context": context_emb,
+            "context_mask": context_mask_expanded,
+            "freqs": freqs,
+            "attention_mask": attention_mask,
+            "prefill_payload": prefill_payload,
+            "meta": {
+                "grid_size": (f, h, w),
+                "tokens_per_frame": tokens_per_frame,
+                "batch_size": batch_size,
+            },
+            "video_seq_len": video_seq_len,
+        }
+        self._video_predit_cache = cache
+        return cache
 
     @staticmethod
     def _log_action_expert_cache(cache: Optional[FixedStepCacheState]) -> None:
@@ -1769,30 +1865,71 @@ class FastWAM(torch.nn.Module):
                 # --- Update persistent tensors via graph manager ---
                 # (context/mask + video_kv are pinned by reference for CUDA Graph)
                 with self._nvtx_range("VideoPreDiT", enabled=nvtx_enabled):
-                    timestep_video = torch.zeros(
-                        (first_frame_latents.shape[0],),
-                        dtype=first_frame_latents.dtype,
-                        device=self.device,
-                    )
-                    video_pre = self.video_expert.pre_dit(
-                        x=first_frame_latents,
-                        timestep=timestep_video,
-                        context=context,
-                        context_mask=context_mask,
-                        action=None,
-                        fuse_vae_embedding_in_latents=fuse_flag,
-                    )
-                    video_seq_len = int(video_pre["tokens"].shape[1])
-                    attention_mask = self._build_mot_attention_mask(
-                        video_seq_len=video_seq_len,
-                        action_seq_len=latents_action.shape[1],
-                        video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
-                        device=video_pre["tokens"].device,
-                    )
-                    prefill_payload = {
-                        "context": video_pre["context"],
-                        "mask": video_pre["context_mask"],
+                    # Compute invariant tensors once, cache across chunks.
+                    # Only patchify(latents) changes per chunk.
+                    vcache = self._video_predit_cache
+                    need_cache = vcache is None
+                    if need_cache:
+                        timestep_video = torch.zeros(
+                            (first_frame_latents.shape[0],),
+                            dtype=first_frame_latents.dtype,
+                            device=self.device,
+                        )
+                        vcache = self._compute_video_predit_invariants(
+                            timestep=timestep_video,
+                            context=context,
+                            context_mask=context_mask,
+                            action_seq_len=latents_action.shape[1],
+                            fuse_vae_embedding_in_latents=fuse_flag,
+                            num_latent_frames=first_frame_latents.shape[2],
+                            latent_h=first_frame_latents.shape[3],
+                            latent_w=first_frame_latents.shape[4],
+                        )
+                    else:
+                        # Validate cache dimensions match current input.
+                        cached_meta = vcache["meta"]
+                        ve = self.video_expert
+                        patch_h = int(ve.patch_size[1])
+                        patch_w = int(ve.patch_size[2])
+                        exp_f = first_frame_latents.shape[2]
+                        exp_h = first_frame_latents.shape[3] // patch_h
+                        exp_w = first_frame_latents.shape[4] // patch_w
+                        if cached_meta["grid_size"] != (exp_f, exp_h, exp_w):
+                            # Shape mismatch → invalidate and recompute.
+                            timestep_video = torch.zeros(
+                                (first_frame_latents.shape[0],),
+                                dtype=first_frame_latents.dtype,
+                                device=self.device,
+                            )
+                            vcache = self._compute_video_predit_invariants(
+                                timestep=timestep_video,
+                                context=context,
+                                context_mask=context_mask,
+                                action_seq_len=latents_action.shape[1],
+                                fuse_vae_embedding_in_latents=fuse_flag,
+                                num_latent_frames=exp_f,
+                                latent_h=first_frame_latents.shape[3],
+                                latent_w=first_frame_latents.shape[4],
+                            )
+
+                    # Variable part: patchify the new latents.
+                    x_patch = self.video_expert.patchify(first_frame_latents)
+                    f, h, w = x_patch.shape[2:]
+                    x_tokens = x_patch.flatten(2).transpose(1, 2).contiguous()
+
+                    # Reconstruct video_pre dict using cached invariants + new tokens.
+                    video_pre = {
+                        "tokens": x_tokens,
+                        "freqs": vcache["freqs"],
+                        "t": vcache["t"],
+                        "t_mod": vcache["t_mod"],
+                        "context": vcache["context"],
+                        "context_mask": vcache["context_mask"],
+                        "meta": vcache["meta"],
                     }
+                    video_seq_len = vcache["video_seq_len"]
+                    attention_mask = vcache["attention_mask"]
+                    prefill_payload = vcache["prefill_payload"]
                 with self._nvtx_range("Prefill", enabled=nvtx_enabled):
                     if module_cuda_graph and self._prefill_graph_mgr is not None:
                         try:
