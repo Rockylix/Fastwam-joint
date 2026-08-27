@@ -101,6 +101,56 @@ class FastWAMJoint(FastWAM):
         )
 
     @torch.no_grad()
+    def _predict_version1_persistent_noise(
+        self,
+        *,
+        packed_latents_video: torch.Tensor,
+        latents_action: torch.Tensor,
+        timestep_video: torch.Tensor,
+        timestep_action: torch.Tensor,
+        step_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one fixed-shape sparse step without reconstructing full video tokens."""
+        controller = getattr(self.mot, "version1_sparse_controller", None)
+        if controller is None or not bool(getattr(controller, "persistent_action_only", False)):
+            raise RuntimeError("Persistent Version1 inference requires an attached action-only controller")
+        if controller.video_grid is None:
+            raise RuntimeError("Persistent Version1 inference has no Step0 video grid")
+        if getattr(self.mot, "nvtx_profile_label", None):
+            self.mot.nvtx_profile_step = int(step_index)
+        controller.prepare_forward(
+            step_index=step_index,
+            video_meta={"grid_size": controller.video_grid},
+            timestep_video=timestep_video,
+            timestep_action=timestep_action,
+        )
+        (
+            embeds_all,
+            attention_mask,
+            freqs_all,
+            context_all,
+            t_mod_all,
+            video_t,
+        ) = controller.prepare_persistent_mot_inputs(
+            packed_video_state=packed_latents_video,
+            latents_action=latents_action,
+            timestep_video=timestep_video,
+            timestep_action=timestep_action,
+        )
+        tokens_out = self.mot.forward_version1_sparse(
+            embeds_all=embeds_all,
+            attention_mask=attention_mask,
+            freqs_all=freqs_all,
+            context_all=context_all,
+            t_mod_all=t_mod_all,
+            controller=controller,
+        )
+        pred_video = controller.post_persistent_video(tokens_out["video"], video_t)
+        pred_action = self.action_expert.post_dit(tokens_out["action"], {})
+        controller.mark_persistent_step_complete()
+        return pred_video, pred_action
+
+    @torch.no_grad()
     def infer_action(
         self,
         prompt: Optional[str],
@@ -123,6 +173,9 @@ class FastWAMJoint(FastWAM):
         expert_cache_cooldown_steps: int = 1,
     ) -> dict[str, Any]:
         self.eval()
+        version1_controller = getattr(self.mot, "version1_sparse_controller", None)
+        if version1_controller is not None:
+            version1_controller.enable_persistent_action_only()
 
         if input_image.ndim == 3:
             input_image = input_image.unsqueeze(0)
@@ -226,6 +279,7 @@ class FastWAMJoint(FastWAM):
             warmup_steps=expert_cache_warmup_steps,
             cooldown_steps=expert_cache_cooldown_steps,
         )
+        packed_latents_video: torch.Tensor | None = None
         for step_idx, (step_t_video, step_delta_video, step_t_action, step_delta_action) in enumerate(
             zip(
                 infer_timesteps_video,
@@ -234,25 +288,54 @@ class FastWAMJoint(FastWAM):
                 infer_deltas_action,
             )
         ):
-            timestep_video = step_t_video.unsqueeze(0).to(dtype=latents_video.dtype, device=self.device)
+            video_dtype = (
+                latents_video.dtype
+                if latents_video is not None
+                else packed_latents_video.dtype
+            )
+            timestep_video = step_t_video.unsqueeze(0).to(dtype=video_dtype, device=self.device)
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
 
-            pred_video_posi, pred_action_posi = self._predict_joint_noise(
-                latents_video=latents_video,
-                latents_action=latents_action,
-                timestep_video=timestep_video,
-                timestep_action=timestep_action,
-                context=context,
-                context_mask=context_mask,
-                fuse_vae_embedding_in_latents=fuse_flag,
-                gt_action=None,
-                expert_cache_state=action_expert_cache,
-                expert_cache_step=step_idx,
-            )
-
-            latents_video = self.infer_video_scheduler.step(pred_video_posi, step_delta_video, latents_video)
+            if step_idx == 0 or version1_controller is None:
+                if latents_video is None:
+                    raise RuntimeError("Dense video latents were released before Step0")
+                pred_video_posi, pred_action_posi = self._predict_joint_noise(
+                    latents_video=latents_video,
+                    latents_action=latents_action,
+                    timestep_video=timestep_video,
+                    timestep_action=timestep_action,
+                    context=context,
+                    context_mask=context_mask,
+                    fuse_vae_embedding_in_latents=fuse_flag,
+                    gt_action=None,
+                    expert_cache_state=action_expert_cache,
+                    expert_cache_step=step_idx,
+                )
+                latents_video = self.infer_video_scheduler.step(
+                    pred_video_posi, step_delta_video, latents_video
+                )
+                latents_video[:, :, 0:1] = first_frame_latents.clone()
+                if version1_controller is not None:
+                    packed_latents_video = version1_controller.pack_persistent_video_state(
+                        latents_video
+                    )
+                    latents_video = None
+            else:
+                if packed_latents_video is None:
+                    raise RuntimeError("Persistent Version1 video patch state is unavailable")
+                pred_video_posi, pred_action_posi = self._predict_version1_persistent_noise(
+                    packed_latents_video=packed_latents_video,
+                    latents_action=latents_action,
+                    timestep_video=timestep_video,
+                    timestep_action=timestep_action,
+                    step_index=step_idx,
+                )
+                packed_latents_video = self.infer_video_scheduler.step(
+                    pred_video_posi,
+                    step_delta_video,
+                    packed_latents_video,
+                )
             latents_action = self.infer_action_scheduler.step(pred_action_posi, step_delta_action, latents_action)
-            latents_video[:, :, 0:1] = first_frame_latents.clone()
 
         self._log_action_expert_cache(action_expert_cache)
         return {

@@ -42,6 +42,33 @@ EVALUATION:
   cuda_graph: false
   torch_compile: false
 
+  # Opt-in FastWAM Joint action-query -> future-latent attention capture.
+  # Spatial normalization is performed offline within each future latent.
+  attention_capture:
+    enabled: false
+    episodes: [0]
+    chunks: [0, 3]
+    output_dir: ${EVALUATION.output_dir}/attention_capture
+    selected_steps: null
+    selected_blocks: null
+
+  # Opt-in FastWAM Joint port of Cosmos3 Edge Version1. Step 0 profiles all
+  # B0-B29; steps 1-N use one fixed Core19+Stable12 mask per future latent.
+  version1:
+    enabled: false
+    top_block_count: 6
+    core_token_count: 19
+    stable_token_count: 12
+    stable_cv_penalty: 1.0
+    velocity_cache: true
+    cuda_graph: true
+    capture:
+      enabled: false
+      episodes: [0]
+      chunks: [0, 3]
+      dense_reference_step: 2
+      output_dir: ${EVALUATION.output_dir}/version1_capture
+
   # Optional external inputs
   dataset_stats_path: null
   device: cuda

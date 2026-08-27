@@ -44,6 +44,8 @@ from libero_utils import (
 )
 from qi.datasets.lerobot.processors.fastwam_processor import FastWAMProcessor
 from qi.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
+from qi.models.wan22.action_future_attention_capture import FastWAMJointAttentionCollector
+from qi.models.wan22.fastwam_joint_version1 import FastWAMJointVersion1Controller
 from qi.utils.pytorch_utils import set_global_seed
 from qi.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from libero.libero import benchmark
@@ -355,6 +357,8 @@ def _predict_action_chunk(
     input_w: int,
     input_h: int,
     model_device: str,
+    episode_idx: int,
+    chunk_idx: int,
 ) -> tuple[np.ndarray, dict, Optional[list[Image.Image]]]:
     num_inference_steps_cfg = cfg.EVALUATION.get("num_inference_steps", None)
     if num_inference_steps_cfg is None:
@@ -394,21 +398,203 @@ def _predict_action_chunk(
         "expert_cache_reuse_steps": int(cfg.EVALUATION.get("expert_cache_reuse_steps", 1)),
         "expert_cache_warmup_steps": int(cfg.EVALUATION.get("expert_cache_warmup_steps", 1)),
         "expert_cache_cooldown_steps": int(cfg.EVALUATION.get("expert_cache_cooldown_steps", 1)),
-        "cuda_graph": bool(cfg.EVALUATION.get("cuda_graph", False)),
     }
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
+    version1_cfg = cfg.EVALUATION.get("version1", None)
+    version1_enabled = bool(version1_cfg is not None and version1_cfg.get("enabled", False))
+    version1_capture_cfg = version1_cfg.get("capture", None) if version1_enabled else None
+    version1_capture_enabled = bool(
+        version1_capture_cfg is not None and version1_capture_cfg.get("enabled", False)
+    )
+    version1_capture_chunks = (
+        set(int(value) for value in version1_capture_cfg.get("chunks", []))
+        if version1_capture_enabled
+        else set()
+    )
+    version1_capture_episodes = (
+        set(int(value) for value in version1_capture_cfg.get("episodes", [0]))
+        if version1_capture_enabled
+        else set()
+    )
+    version1_capture_this_chunk = (
+        version1_capture_enabled
+        and chunk_idx in version1_capture_chunks
+        and episode_idx in version1_capture_episodes
+    )
+    infer_fn = model.infer_joint if visualize_future_video or version1_capture_this_chunk else model.infer_action
+    infer_params = inspect.signature(infer_fn).parameters
+    cuda_graph = bool(cfg.EVALUATION.get("cuda_graph", False))
+    if "cuda_graph" in infer_params:
+        infer_kwargs["cuda_graph"] = cuda_graph
+    elif cuda_graph:
+        raise ValueError(
+            f"{type(model).__name__}.{infer_fn.__name__} does not support "
+            "EVALUATION.cuda_graph=true."
+        )
+
     predicted_future_frames = None
-    if visualize_future_video:
+    if visualize_future_video or version1_capture_this_chunk:
         infer_kwargs["num_video_frames"] = _get_num_video_frames(cfg)
-    elif "num_video_frames" in inspect.signature(model.infer_action).parameters:
+    elif "num_video_frames" in infer_params:
         infer_kwargs["num_video_frames"] = _get_num_video_frames(cfg)
 
+    capture_cfg = cfg.EVALUATION.get("attention_capture", None)
+    capture_enabled = bool(capture_cfg is not None and capture_cfg.get("enabled", False))
+    capture_chunks = set(int(value) for value in capture_cfg.get("chunks", [])) if capture_enabled else set()
+    capture_episodes = set(int(value) for value in capture_cfg.get("episodes", [0])) if capture_enabled else set()
+    capture_this_chunk = capture_enabled and chunk_idx in capture_chunks and episode_idx in capture_episodes
+
+    if version1_enabled:
+        if capture_enabled:
+            raise ValueError("EVALUATION.version1 and EVALUATION.attention_capture cannot be enabled together.")
+        if bool(infer_kwargs["expert_cache"]):
+            raise ValueError("EVALUATION.version1 requires expert_cache=false.")
+        if cuda_graph or bool(cfg.EVALUATION.get("torch_compile", False)):
+            raise ValueError("EVALUATION.version1 initially requires cuda_graph=false and torch_compile=false.")
+        if not hasattr(model, "mot") or not hasattr(model, "infer_joint"):
+            raise TypeError("EVALUATION.version1 requires a FastWAMJoint model.")
+
     with torch.no_grad():
-        if visualize_future_video:
-            pred = model.infer_joint(**infer_kwargs)
-            predicted_future_frames = _select_predicted_future_frames(pred["video"], cfg)
+        if version1_enabled:
+            controller = FastWAMJointVersion1Controller(
+                mot=model.mot,
+                num_steps=num_inference_steps,
+                top_block_count=int(version1_cfg.get("top_block_count", 6)),
+                core_token_count=int(version1_cfg.get("core_token_count", 19)),
+                stable_token_count=int(version1_cfg.get("stable_token_count", 12)),
+                stable_cv_penalty=float(version1_cfg.get("stable_cv_penalty", 1.0)),
+                velocity_cache=bool(version1_cfg.get("velocity_cache", True)),
+                cuda_graph=bool(version1_cfg.get("cuda_graph", True)),
+            )
+            with controller:
+                pred = infer_fn(**infer_kwargs)
+
+            if version1_capture_this_chunk:
+                capture_root = Path(
+                    version1_capture_cfg.get(
+                        "output_dir", Path(cfg.EVALUATION.output_dir) / "version1_capture"
+                    )
+                )
+                chunk_output = capture_root / f"episode_{episode_idx:03d}" / f"chunk_{chunk_idx:03d}"
+                controller.save_artifacts(
+                    chunk_output / "version1",
+                    metadata={
+                        "task_suite": str(cfg.EVALUATION.task_suite_name),
+                        "task_id": int(cfg.EVALUATION.task_id),
+                        "task_description": task_description,
+                        "prompt": prompt,
+                        "episode": int(episode_idx),
+                        "chunk": int(chunk_idx),
+                        "seed": None if cfg.get("seed") is None else int(cfg.seed),
+                        "checkpoint": str(cfg.ckpt),
+                    },
+                )
+                sparse_frame_dir = chunk_output / "sparse_future_frames"
+                sparse_frame_dir.mkdir(parents=True, exist_ok=False)
+                for frame_idx, frame in enumerate(pred["video"]):
+                    image_frame = frame if isinstance(frame, Image.Image) else Image.fromarray(np.asarray(frame))
+                    image_frame.convert("RGB").save(sparse_frame_dir / f"frame_{frame_idx:03d}.png")
+
+                dense_kwargs = dict(infer_kwargs)
+                dense_kwargs = {
+                    key: value
+                    for key, value in dense_kwargs.items()
+                    if key in inspect.signature(model.infer_joint).parameters
+                }
+                dense_reference = model.infer_joint(**dense_kwargs)
+                selected_blocks = [int(value) for value in controller.plan.selected_blocks_ranked.cpu().tolist()]
+                dense_capture_dir = chunk_output / "dense_step02_selected_blocks"
+                collector = FastWAMJointAttentionCollector(
+                    output_dir=dense_capture_dir,
+                    num_steps=num_inference_steps,
+                    num_blocks=int(model.mot.num_layers),
+                    episode=episode_idx,
+                    chunk=chunk_idx,
+                    task_suite=str(cfg.EVALUATION.task_suite_name),
+                    task_id=int(cfg.EVALUATION.task_id),
+                    task_description=task_description,
+                    prompt=prompt,
+                    seed=None if cfg.get("seed") is None else int(cfg.seed),
+                    checkpoint=str(cfg.ckpt),
+                    selected_steps=[int(version1_capture_cfg.get("dense_reference_step", 2))],
+                    selected_blocks=selected_blocks,
+                )
+                with collector:
+                    collector.attach(model.mot)
+                    collector.save_conditioning_image(imgs)
+                    dense_captured = model.infer_joint(**dense_kwargs)
+                    collector.record_paired_outputs(dense_reference, dense_captured)
+                    collector.save_predicted_video(dense_reference["video"])
+
+                sparse_action = pred["action"].detach().float().cpu()
+                dense_action = dense_reference["action"].detach().float().cpu()
+                difference = sparse_action - dense_action
+                denominator = torch.linalg.vector_norm(dense_action).clamp_min(1e-12)
+                cosine_denominator = (
+                    torch.linalg.vector_norm(sparse_action) * torch.linalg.vector_norm(dense_action)
+                ).clamp_min(1e-12)
+                paired = {
+                    "sparse_action_relative_l2_vs_dense": float(
+                        torch.linalg.vector_norm(difference) / denominator
+                    ),
+                    "sparse_action_cosine_vs_dense": float(
+                        torch.dot(sparse_action.reshape(-1), dense_action.reshape(-1))
+                        / cosine_denominator
+                    ),
+                    "sparse_action_max_abs_vs_dense": float(difference.abs().max()),
+                    "environment_action_source": "version1_sparse",
+                    "dense_reference_used_for_environment": False,
+                }
+                (chunk_output / "dense_sparse_action_validation.json").write_text(
+                    json.dumps(paired, indent=2) + "\n", encoding="utf-8"
+                )
+                logging.info("Saved FastWAM Joint Version1 capture: %s", chunk_output)
+        elif capture_this_chunk:
+            if bool(infer_kwargs["expert_cache"]):
+                raise ValueError("EVALUATION.attention_capture requires expert_cache=false.")
+            if float(infer_kwargs["text_cfg_scale"]) != 1.0:
+                raise ValueError("FastWAM Joint attention capture currently requires text_cfg_scale=1.0.")
+            if not hasattr(model, "mot") or not hasattr(model, "infer_joint"):
+                raise TypeError("Attention capture requires a FastWAMJoint model with mot and infer_joint.")
+
+            capture_kwargs = dict(infer_kwargs)
+            capture_kwargs["num_video_frames"] = _get_num_video_frames(cfg)
+            infer_joint_params = inspect.signature(model.infer_joint).parameters
+            capture_kwargs = {key: value for key, value in capture_kwargs.items() if key in infer_joint_params}
+            baseline_pred = model.infer_joint(**capture_kwargs)
+
+            capture_root = Path(capture_cfg.get("output_dir", Path(cfg.EVALUATION.output_dir) / "attention_capture"))
+            chunk_output = capture_root / f"episode_{episode_idx:03d}" / f"chunk_{chunk_idx:03d}"
+            selected_steps = capture_cfg.get("selected_steps", None)
+            selected_blocks = capture_cfg.get("selected_blocks", None)
+            collector = FastWAMJointAttentionCollector(
+                output_dir=chunk_output,
+                num_steps=num_inference_steps,
+                num_blocks=int(model.mot.num_layers),
+                episode=episode_idx,
+                chunk=chunk_idx,
+                task_suite=str(cfg.EVALUATION.task_suite_name),
+                task_id=int(cfg.EVALUATION.task_id),
+                task_description=task_description,
+                prompt=prompt,
+                seed=None if cfg.get("seed") is None else int(cfg.seed),
+                checkpoint=str(cfg.ckpt),
+                selected_steps=None if selected_steps is None else list(selected_steps),
+                selected_blocks=None if selected_blocks is None else list(selected_blocks),
+            )
+            with collector:
+                collector.attach(model.mot)
+                collector.save_conditioning_image(imgs)
+                captured_pred = model.infer_joint(**capture_kwargs)
+                collector.record_paired_outputs(baseline_pred, captured_pred)
+                collector.save_predicted_video(baseline_pred["video"])
+            pred = baseline_pred
+            logging.info("Saved FastWAM Joint attention capture: %s", chunk_output)
         else:
-            pred = model.infer_action(**infer_kwargs)
+            pred = infer_fn(**infer_kwargs)
+
+        if visualize_future_video:
+            predicted_future_frames = _select_predicted_future_frames(pred["video"], cfg)
     action = pred["action"]  # [T, D]
 
     action = _denormalize_action(action, processor)[0]  # [T, D]
@@ -481,6 +667,7 @@ def run_single_episode(
     current_predicted_future_clip: Optional[dict[str, Any]] = None
     current_replan_step = 0
     current_replan_idx = -1
+    action_chunk_idx = -1
 
     t = 0
     done = False
@@ -493,6 +680,7 @@ def run_single_episode(
             continue
 
         if len(pending_actions) == 0:
+            action_chunk_idx += 1
             _sync_cuda_if_needed(model_device)
             chunk_t0 = time.perf_counter()
             action_chunk, imgs, predicted_future_frames = _predict_action_chunk(
@@ -505,6 +693,8 @@ def run_single_episode(
                 input_w=input_w,
                 input_h=input_h,
                 model_device=model_device,
+                episode_idx=episode_idx,
+                chunk_idx=action_chunk_idx,
             )
             _sync_cuda_if_needed(model_device)
             chunk_elapsed = time.perf_counter() - chunk_t0
@@ -513,7 +703,7 @@ def run_single_episode(
                 if len(chunk_timings) == 2:
                     print(_format_first_chunk_timing(chunk_timings), flush=True)
             if predicted_future_frames is not None:
-                current_replan_idx += 1
+                current_replan_idx = action_chunk_idx
                 current_predicted_future_clip = {
                     "replan_idx": current_replan_idx,
                     "gt_frames": [imgs.copy()],

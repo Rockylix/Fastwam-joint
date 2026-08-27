@@ -1,14 +1,43 @@
 from __future__ import annotations
 
-from typing import Dict, Optional
+from contextlib import contextmanager
+from typing import Dict, Iterator, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .wan_video_dit import flash_attention, modulate, rope_apply
 from qi.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+
+def _version1_sparse_ffn_impl(
+    x: torch.Tensor,
+    gate_mlp: torch.Tensor,
+    shift_mlp: torch.Tensor,
+    scale_mlp: torch.Tensor,
+    weight1: torch.Tensor,
+    bias1: torch.Tensor,
+    weight2: torch.Tensor,
+    bias2: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    mlp_input = F.layer_norm(x, (x.shape[-1],), eps=eps)
+    mlp_input = mlp_input * (1.0 + scale_mlp) + shift_mlp
+    hidden = F.linear(mlp_input, weight1, bias1)
+    hidden = F.gelu(hidden, approximate="tanh")
+    output = F.linear(hidden, weight2, bias2)
+    return x + gate_mlp * output
+
+
+_version1_sparse_ffn = torch.compile(
+    _version1_sparse_ffn_impl,
+    fullgraph=True,
+    dynamic=False,
+    mode="default",
+)
 
 
 class MoT(nn.Module):
@@ -54,6 +83,21 @@ class MoT(nn.Module):
         for name in self.expert_order:
             expert = self.mixtures[name]
             logger.info(f"  Expert '{name}': num_params={sum(p.numel() for p in expert.parameters()) / 1e9:.2f} B")
+
+    @contextmanager
+    def _nvtx_profile_range(self, name: str) -> Iterator[None]:
+        """Emit detailed MoT ranges only for an explicitly profiled request."""
+        label = getattr(self, "nvtx_profile_label", None)
+        if not label:
+            yield
+            return
+        step = getattr(self, "nvtx_profile_step", None)
+        step_label = "stepNA" if step is None else f"step{int(step):02d}"
+        torch.cuda.nvtx.range_push(f"{label}/{step_label}/{name}")
+        try:
+            yield
+        finally:
+            torch.cuda.nvtx.range_pop()
 
     @staticmethod
     def _split_modulation(block, t_mod: torch.Tensor):
@@ -121,6 +165,163 @@ class MoT(nn.Module):
         x = block.gate(x, gate_mlp, block.ffn(mlp_input))
         return x
 
+    def _apply_version1_sparse_post_block(
+        self,
+        block,
+        residual_x: torch.Tensor,
+        mixed_attn_out: torch.Tensor,
+        gate_msa: torch.Tensor,
+        shift_mlp: torch.Tensor,
+        scale_mlp: torch.Tensor,
+        gate_mlp: torch.Tensor,
+        context_payload: Optional[dict],
+        cached_cross_attention_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        x = block.gate(residual_x, gate_msa, block.self_attn.o(mixed_attn_out))
+        if context_payload is not None:
+            context = context_payload.get("context")
+            if context is not None:
+                context_mask = context_payload.get("mask")
+                if context_mask is not None and context_mask.dim() == 3:
+                    context_mask = context_mask.unsqueeze(1)
+                if cached_cross_attention_kv is None:
+                    cross_output = block.cross_attn(block.norm3(x), context, ctx_mask=context_mask)
+                else:
+                    cross_k, cross_v = cached_cross_attention_kv
+                    cross_attn = block.cross_attn
+                    cross_q = cross_attn.norm_q(cross_attn.q(block.norm3(x)))
+                    cross_output = flash_attention(
+                        q=cross_q,
+                        k=cross_k,
+                        v=cross_v,
+                        num_heads=cross_attn.num_heads,
+                        ctx_mask=context_mask,
+                    )
+                    cross_output = cross_attn.o(cross_output)
+                x = x + cross_output
+
+        if (
+            isinstance(block.ffn, nn.Sequential)
+            and len(block.ffn) == 3
+            and isinstance(block.ffn[0], nn.Linear)
+            and isinstance(block.ffn[2], nn.Linear)
+            and block.ffn[0].bias is not None
+            and block.ffn[2].bias is not None
+        ):
+            if getattr(self, "_version1_sparse_ffn_enabled", True):
+                try:
+                    result = _version1_sparse_ffn(
+                        x,
+                        gate_mlp,
+                        shift_mlp,
+                        scale_mlp,
+                        block.ffn[0].weight,
+                        block.ffn[0].bias,
+                        block.ffn[2].weight,
+                        block.ffn[2].bias,
+                        float(block.norm2.eps),
+                    )
+                    self._version1_sparse_ffn_enabled = True
+                    return result
+                except Exception as exc:
+                    self._version1_sparse_ffn_enabled = False
+                    self._version1_sparse_ffn_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "Version1 compiled FFN failed; using eager FFN for this model: %s",
+                        exc,
+                    )
+            return _version1_sparse_ffn_impl(
+                x,
+                gate_mlp,
+                shift_mlp,
+                scale_mlp,
+                block.ffn[0].weight,
+                block.ffn[0].bias,
+                block.ffn[2].weight,
+                block.ffn[2].bias,
+                float(block.norm2.eps),
+            )
+        mlp_input = modulate(block.norm2(x), shift_mlp, scale_mlp)
+        return block.gate(x, gate_mlp, block.ffn(mlp_input))
+
+    @staticmethod
+    @torch.no_grad()
+    def _prepare_version1_fused_qkv(self_attn: nn.Module, *, allow_rebuild: bool = False) -> bool:
+        """Prepare one inference-only BF16 QKV weight without persistent duplication."""
+        if self_attn.training:
+            raise RuntimeError("Version1 fused QKV is an irreversible inference-only optimization")
+        if hasattr(self_attn, "_version1_fused_qkv_weight"):
+            fused_weight = self_attn._version1_fused_qkv_weight
+            fused_bias = self_attn._version1_fused_qkv_bias
+            projections = (self_attn.q, self_attn.k, self_attn.v)
+            width = int(projections[0].out_features)
+            invalid = []
+            for index, projection in enumerate(projections):
+                expected_weight_offset = fused_weight.storage_offset() + index * width * int(
+                    projection.in_features
+                )
+                if not (
+                    projection.weight.shape == (width, int(projection.in_features))
+                    and projection.weight.dtype == fused_weight.dtype
+                    and projection.weight.device == fused_weight.device
+                    and projection.weight.untyped_storage().data_ptr()
+                    == fused_weight.untyped_storage().data_ptr()
+                    and projection.weight.storage_offset() == expected_weight_offset
+                ):
+                    invalid.append(f"weight[{index}]")
+                if fused_bias is not None:
+                    expected_bias_offset = fused_bias.storage_offset() + index * width
+                    if not (
+                        projection.bias is not None
+                        and projection.bias.dtype == fused_bias.dtype
+                        and projection.bias.device == fused_bias.device
+                        and projection.bias.untyped_storage().data_ptr()
+                        == fused_bias.untyped_storage().data_ptr()
+                        and projection.bias.storage_offset() == expected_bias_offset
+                    ):
+                        invalid.append(f"bias[{index}]")
+            if invalid:
+                if not allow_rebuild:
+                    raise RuntimeError(
+                        "Version1 fused QKV storage was invalidated by model.to(), assign=True load, "
+                        "or parameter rebinding; rebuild the inference model before reuse; invalid="
+                        + ",".join(invalid)
+                    )
+                del self_attn._version1_fused_qkv_weight
+                del self_attn._version1_fused_qkv_bias
+            else:
+                return True
+        projections = (self_attn.q, self_attn.k, self_attn.v)
+        if not all(isinstance(projection, nn.Linear) for projection in projections):
+            return False
+        output_dims = [int(projection.out_features) for projection in projections]
+        if len(set(output_dims)) != 1:
+            return False
+        has_bias = [projection.bias is not None for projection in projections]
+        if len(set(has_bias)) != 1:
+            return False
+
+        fused_weight = torch.cat([projection.weight.detach() for projection in projections], dim=0)
+        fused_bias = (
+            torch.cat([projection.bias.detach() for projection in projections], dim=0)
+            if has_bias[0]
+            else None
+        )
+        width = output_dims[0]
+        for index, projection in enumerate(projections):
+            projection.weight = nn.Parameter(
+                fused_weight.narrow(0, index * width, width),
+                requires_grad=False,
+            )
+            if fused_bias is not None:
+                projection.bias = nn.Parameter(
+                    fused_bias.narrow(0, index * width, width),
+                    requires_grad=False,
+                )
+        self_attn._version1_fused_qkv_weight = fused_weight
+        self_attn._version1_fused_qkv_bias = fused_bias
+        return True
+
     def _build_expert_attention_io(
         self,
         expert,
@@ -128,6 +329,8 @@ class MoT(nn.Module):
         x: torch.Tensor,
         freqs: torch.Tensor,
         t_mod: torch.Tensor,
+        *,
+        version1_fused_qkv: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -163,30 +366,43 @@ class MoT(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(block, t_mod)
         attn_input = modulate(block.norm1(x), shift_msa, scale_msa)
 
-        # Fused QKV: quantize attn_input once, then run 3 GEMMs.
-        # This eliminates 2 redundant quantize kernels per layer per step.
+        # Version1 BF16 QKV: use one wide GEMM so small-M sparse inputs expose
+        # enough N tiles to occupy the GPU and avoid two kernel launches.
         sa = block.self_attn
-        from qi.quantization.modules import WeightOnlyLinear
-        from qi.quantization.backends.int8_w8a8_ops import Int8W8A8Backend
-        if (
-            isinstance(sa.q, WeightOnlyLinear)
-            and isinstance(sa.k, WeightOnlyLinear)
-            and isinstance(sa.v, WeightOnlyLinear)
-            and isinstance(sa.q.backend, Int8W8A8Backend)
-            and sa.q.backend is sa.k.backend is sa.v.backend
-        ):
-            q_raw, k_raw, v = sa.q.backend.fused_qkv_linear(
+        used_version1_fused_qkv = version1_fused_qkv and self._prepare_version1_fused_qkv(sa)
+        if used_version1_fused_qkv:
+            qkv = F.linear(
                 attn_input,
-                qw_q=sa.q.qweight, qw_k=sa.k.qweight, qw_v=sa.v.qweight,
-                ws_q=sa.q.scales, ws_k=sa.k.scales, ws_v=sa.v.scales,
-                bias_q=sa.q.bias, bias_k=sa.k.bias, bias_v=sa.v.bias,
+                sa._version1_fused_qkv_weight,
+                sa._version1_fused_qkv_bias,
             )
+            q_raw, k_raw, v = qkv.chunk(3, dim=-1)
             q = sa.norm_q(q_raw)
             k = sa.norm_k(k_raw)
         else:
-            q = sa.norm_q(sa.q(attn_input))
-            k = sa.norm_k(sa.k(attn_input))
-            v = sa.v(attn_input)
+            # Fused INT8 QKV: quantize attn_input once, then run 3 GEMMs.
+            # This eliminates 2 redundant quantize kernels per layer per step.
+            from qi.quantization.modules import WeightOnlyLinear
+            from qi.quantization.backends.int8_w8a8_ops import Int8W8A8Backend
+            if (
+                isinstance(sa.q, WeightOnlyLinear)
+                and isinstance(sa.k, WeightOnlyLinear)
+                and isinstance(sa.v, WeightOnlyLinear)
+                and isinstance(sa.q.backend, Int8W8A8Backend)
+                and sa.q.backend is sa.k.backend is sa.v.backend
+            ):
+                q_raw, k_raw, v = sa.q.backend.fused_qkv_linear(
+                    attn_input,
+                    qw_q=sa.q.qweight, qw_k=sa.k.qweight, qw_v=sa.v.qweight,
+                    ws_q=sa.q.scales, ws_k=sa.k.scales, ws_v=sa.v.scales,
+                    bias_q=sa.q.bias, bias_k=sa.k.bias, bias_v=sa.v.bias,
+                )
+                q = sa.norm_q(q_raw)
+                k = sa.norm_k(k_raw)
+            else:
+                q = sa.norm_q(sa.q(attn_input))
+                k = sa.norm_k(sa.k(attn_input))
+                v = sa.v(attn_input)
 
         q = rope_apply(q, freqs, block.num_heads)
         k = rope_apply(k, freqs, block.num_heads)
@@ -483,6 +699,219 @@ class MoT(nn.Module):
             )
         return x
 
+    def prepare_version1_sparse_kernels(self, *, allow_rebuild: bool = False) -> None:
+        """Materialize inference-only wide-QKV weights before graph capture."""
+        storage_changed = False
+        for expert in self.mixtures.values():
+            for block in expert.blocks:
+                previous = getattr(block.self_attn, "_version1_fused_qkv_weight", None)
+                previous_ptr = (
+                    previous.untyped_storage().data_ptr()
+                    if isinstance(previous, torch.Tensor)
+                    else None
+                )
+                self._prepare_version1_fused_qkv(block.self_attn, allow_rebuild=allow_rebuild)
+                current = getattr(block.self_attn, "_version1_fused_qkv_weight", None)
+                current_ptr = (
+                    current.untyped_storage().data_ptr()
+                    if isinstance(current, torch.Tensor)
+                    else None
+                )
+                storage_changed = storage_changed or previous_ptr != current_ptr
+        if storage_changed:
+            self._version1_sparse_kernel_generation = (
+                int(getattr(self, "_version1_sparse_kernel_generation", 0)) + 1
+            )
+            manager = getattr(self, "_version1_sparse_graph_manager", None)
+            if manager is not None:
+                manager.reset()
+
+    def _forward_version1_sparse_body(
+        self,
+        *,
+        embeds_all: Dict[str, torch.Tensor],
+        attention_mask: torch.Tensor,
+        freqs_all: Dict[str, torch.Tensor],
+        context_all: Dict[str, Optional[dict]],
+        t_mod_all: Dict[str, torch.Tensor],
+        condition_kv_by_block: tuple[tuple[torch.Tensor, torch.Tensor], ...],
+        cross_attention_kv_by_block: Optional[
+            tuple[Dict[str, tuple[torch.Tensor, torch.Tensor]], ...]
+        ] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Dedicated Step1-N branch for packed future/action queries.
+
+        Query order is ``[selected future, action]``. Key/value order is
+        ``[cached condition, selected future, action]``. Only dynamic
+        future/action Q/K/V and post blocks are recomputed.
+        """
+        if self.training or torch.is_grad_enabled():
+            raise RuntimeError("Version1 sparse forward is inference-only")
+        if self.expert_order != ["video", "action"]:
+            raise ValueError(f"Unexpected Version1 expert order {self.expert_order}")
+
+        tokens_all = {name: embeds_all[name] for name in self.expert_order}
+        for layer_idx in range(self.num_layers):
+            q_chunks = []
+            k_chunks = []
+            v_chunks = []
+            cached = {}
+            seq_lens = []
+
+            for name in self.expert_order:
+                expert = self.mixtures[name]
+                block = expert.blocks[layer_idx]
+                with self._nvtx_profile_range(f"B{layer_idx:02d}/qkv_{name}"):
+                    (
+                        q,
+                        k,
+                        v,
+                        residual_x,
+                        gate_msa,
+                        shift_mlp,
+                        scale_mlp,
+                        gate_mlp,
+                        use_gradient_checkpointing,
+                    ) = self._build_expert_attention_io(
+                        expert=expert,
+                        block=block,
+                        x=tokens_all[name],
+                        freqs=freqs_all[name],
+                        t_mod=t_mod_all[name],
+                        version1_fused_qkv=True,
+                    )
+                q_chunks.append(q)
+                k_chunks.append(k)
+                v_chunks.append(v)
+                seq_lens.append(int(tokens_all[name].shape[1]))
+                cached[name] = (
+                    block,
+                    residual_x,
+                    gate_msa,
+                    shift_mlp,
+                    scale_mlp,
+                    gate_mlp,
+                    use_gradient_checkpointing,
+                )
+
+            q_cat = torch.cat(q_chunks, dim=1)
+            dynamic_k = torch.cat(k_chunks, dim=1)
+            dynamic_v = torch.cat(v_chunks, dim=1)
+            condition_k, condition_v = condition_kv_by_block[layer_idx]
+            k_cat = torch.cat((condition_k, dynamic_k), dim=1)
+            v_cat = torch.cat((condition_v, dynamic_v), dim=1)
+            if tuple(attention_mask.shape) != (int(q_cat.shape[1]), int(k_cat.shape[1])):
+                raise ValueError(
+                    f"Version1 rectangular mask {tuple(attention_mask.shape)} does not match "
+                    f"Q/K={(int(q_cat.shape[1]), int(k_cat.shape[1]))}"
+                )
+
+            with self._nvtx_profile_range(f"B{layer_idx:02d}/attention_rectangular"):
+                mixed = self._mixed_attention(
+                    q_cat=q_cat,
+                    k_cat=k_cat,
+                    v_cat=v_cat,
+                    attention_mask=attention_mask,
+                )
+
+            start = 0
+            for name, seq_len in zip(self.expert_order, seq_lens):
+                end = start + seq_len
+                (
+                    block,
+                    residual_x,
+                    gate_msa,
+                    shift_mlp,
+                    scale_mlp,
+                    gate_mlp,
+                    use_gradient_checkpointing,
+                ) = cached[name]
+                with self._nvtx_profile_range(f"B{layer_idx:02d}/post_{name}"):
+                    cached_cross_kv = (
+                        None
+                        if cross_attention_kv_by_block is None
+                        else cross_attention_kv_by_block[layer_idx].get(name)
+                    )
+                    tokens_all[name] = self._apply_version1_sparse_post_block(
+                        block=block,
+                        residual_x=residual_x,
+                        mixed_attn_out=mixed[:, start:end],
+                        gate_msa=gate_msa,
+                        shift_mlp=shift_mlp,
+                        scale_mlp=scale_mlp,
+                        gate_mlp=gate_mlp,
+                        context_payload=context_all.get(name),
+                        cached_cross_attention_kv=cached_cross_kv,
+                    )
+                start = end
+
+        return tokens_all
+
+    def forward_version1_sparse(
+        self,
+        *,
+        embeds_all: Dict[str, torch.Tensor],
+        attention_mask: torch.Tensor,
+        freqs_all: Dict[str, torch.Tensor],
+        context_all: Dict[str, Optional[dict]],
+        t_mod_all: Dict[str, torch.Tensor],
+        controller,
+    ) -> Dict[str, torch.Tensor]:
+        if controller.current_step is None or controller.current_step <= 0:
+            raise RuntimeError("Version1 sparse forward requires a post-profile denoise step")
+        self.prepare_version1_sparse_kernels()
+        condition_kv = controller.condition_kv_by_block()
+        cross_attention_kv = controller.cross_attention_kv_by_block()
+        tokens_all = None
+        if (
+            controller.cuda_graph
+            and controller.graph_fallback_error is None
+            and torch.cuda.is_available()
+        ):
+            from .fastwam_sparse_graph import FastWAMSparseGraphManager
+
+            manager = getattr(self, "_version1_sparse_graph_manager", None)
+            if manager is None:
+                manager = FastWAMSparseGraphManager(self)
+                self._version1_sparse_graph_manager = manager
+            try:
+                capture_count = manager.capture_count
+                with self._nvtx_profile_range("graph_capture_or_replay"):
+                    tokens_all = manager.run(
+                        embeds_all=embeds_all,
+                        attention_mask=attention_mask,
+                        freqs_all=freqs_all,
+                        context_all=context_all,
+                        t_mod_all=t_mod_all,
+                        condition_kv_by_block=condition_kv,
+                        cross_attention_kv_by_block=cross_attention_kv,
+                        update_invariants=controller.current_step == 1,
+                    )
+                if manager.capture_count > capture_count:
+                    logger.info("Captured FastWAM Version1 sparse CUDA Graph")
+            except RuntimeError as exc:
+                controller.graph_fallback_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Version1 sparse CUDA Graph failed; using eager sparse body: %s", exc)
+                try:
+                    torch.cuda.synchronize(device=embeds_all["video"].device)
+                except Exception:
+                    pass
+                manager.reset(clear_diagnostics=False)
+        if tokens_all is None:
+            tokens_all = self._forward_version1_sparse_body(
+                embeds_all=embeds_all,
+                attention_mask=attention_mask,
+                freqs_all=freqs_all,
+                context_all=context_all,
+                t_mod_all=t_mod_all,
+                condition_kv_by_block=condition_kv,
+                cross_attention_kv_by_block=cross_attention_kv,
+            )
+        if bool(getattr(controller, "persistent_action_only", False)):
+            return tokens_all
+        with self._nvtx_profile_range("restore"):
+            return controller.complete_mot_forward(tokens_all)
+
     def forward(
         self,
         embeds_all: Dict[str, torch.Tensor],
@@ -506,6 +935,35 @@ class MoT(nn.Module):
         if attention_mask.shape[0] != attention_mask.shape[1]:
             raise ValueError(f"`attention_mask` must be square, got shape {tuple(attention_mask.shape)}")
 
+        version1_controller = getattr(self, "version1_sparse_controller", None)
+        if version1_controller is not None:
+            if getattr(self, "action_future_attention_observer", None) is not None:
+                raise RuntimeError("Version1 sparse inference cannot share the read-only attention observer")
+            with self._nvtx_profile_range("pack"):
+                (
+                    embeds_all,
+                    attention_mask,
+                    freqs_all,
+                    context_all,
+                    t_mod_all,
+                ) = version1_controller.prepare_mot_inputs(
+                    embeds_all=embeds_all,
+                    attention_mask=attention_mask,
+                    freqs_all=freqs_all,
+                    context_all=context_all,
+                    t_mod_all=t_mod_all,
+                    expert_order=self.expert_order,
+                )
+            if version1_controller.current_step is not None and version1_controller.current_step > 0:
+                return self.forward_version1_sparse(
+                    embeds_all=embeds_all,
+                    attention_mask=attention_mask,
+                    freqs_all=freqs_all,
+                    context_all=context_all,
+                    t_mod_all=t_mod_all,
+                    controller=version1_controller,
+                )
+
         tokens_all = {k: v for k, v in embeds_all.items()}
 
         for layer_idx in range(self.num_layers):
@@ -522,23 +980,24 @@ class MoT(nn.Module):
                 freqs = freqs_all[name]
                 t_mod = t_mod_all[name]
 
-                (
-                    q,
-                    k,
-                    v,
-                    residual_x,
-                    gate_msa,
-                    shift_mlp,
-                    scale_mlp,
-                    gate_mlp,
-                    use_gradient_checkpointing,
-                ) = self._build_expert_attention_io(
-                    expert=expert,
-                    block=block,
-                    x=x,
-                    freqs=freqs,
-                    t_mod=t_mod,
-                )
+                with self._nvtx_profile_range(f"B{layer_idx:02d}/qkv_{name}"):
+                    (
+                        q,
+                        k,
+                        v,
+                        residual_x,
+                        gate_msa,
+                        shift_mlp,
+                        scale_mlp,
+                        gate_mlp,
+                        use_gradient_checkpointing,
+                    ) = self._build_expert_attention_io(
+                        expert=expert,
+                        block=block,
+                        x=x,
+                        freqs=freqs,
+                        t_mod=t_mod,
+                    )
 
                 q_chunks.append(q)
                 k_chunks.append(k)
@@ -558,15 +1017,46 @@ class MoT(nn.Module):
             q_cat = torch.cat(q_chunks, dim=1)
             k_cat = torch.cat(k_chunks, dim=1)
             v_cat = torch.cat(v_chunks, dim=1)
-
-            total_seq = q_cat.shape[1]
-            if attention_mask.shape[0] != total_seq:
+            query_seq = q_cat.shape[1]
+            key_value_seq = k_cat.shape[1]
+            if tuple(attention_mask.shape) != (query_seq, key_value_seq):
                 raise ValueError(
-                    "Attention mask seq length mismatch: "
-                    f"mask={attention_mask.shape[0]} vs tokens={total_seq}"
+                    "Attention mask query/key length mismatch: "
+                    f"mask={tuple(attention_mask.shape)} vs Q/K={(query_seq, key_value_seq)}"
                 )
 
-            mixed = self._mixed_attention(q_cat=q_cat, k_cat=k_cat, v_cat=v_cat, attention_mask=attention_mask)
+            with self._nvtx_profile_range(f"B{layer_idx:02d}/attention"):
+                mixed = self._mixed_attention(
+                    q_cat=q_cat,
+                    k_cat=k_cat,
+                    v_cat=v_cat,
+                    attention_mask=attention_mask,
+                )
+            if version1_controller is not None:
+                with self._nvtx_profile_range(f"B{layer_idx:02d}/profile"):
+                    version1_controller.observe_dense_block(
+                        layer_index=layer_idx,
+                        q_cat=q_cat,
+                        k_cat=k_cat,
+                        v_cat=v_cat,
+                        attention_mask=attention_mask,
+                        num_heads=self.num_heads,
+                        expert_order=self.expert_order,
+                        seq_lens=seq_lens,
+                    )
+            observer = getattr(self, "action_future_attention_observer", None)
+            if observer is not None:
+                observer.observe(
+                    layer_index=layer_idx,
+                    q_cat=q_cat,
+                    k_cat=k_cat,
+                    v_cat=v_cat,
+                    mixed_output=mixed,
+                    attention_mask=attention_mask,
+                    num_heads=self.num_heads,
+                    expert_order=self.expert_order,
+                    seq_lens=seq_lens,
+                )
 
             start = 0
             for name, seq_len in zip(self.expert_order, seq_lens):
@@ -577,19 +1067,23 @@ class MoT(nn.Module):
                 block = cached_expert["block"]
                 context_payload = context_all.get(name)
 
-                updated_tokens = self._apply_post_with_optional_checkpoint(
-                    block=block,
-                    residual_x=cached_expert["residual_x"],
-                    gate_msa=cached_expert["gate_msa"],
-                    shift_mlp=cached_expert["shift_mlp"],
-                    scale_mlp=cached_expert["scale_mlp"],
-                    gate_mlp=cached_expert["gate_mlp"],
-                    use_gradient_checkpointing=cached_expert["use_gradient_checkpointing"],
-                    mixed_slice=mixed_slice,
-                    context_payload=context_payload,
-                )
+                with self._nvtx_profile_range(f"B{layer_idx:02d}/post_{name}"):
+                    updated_tokens = self._apply_post_with_optional_checkpoint(
+                        block=block,
+                        residual_x=cached_expert["residual_x"],
+                        gate_msa=cached_expert["gate_msa"],
+                        shift_mlp=cached_expert["shift_mlp"],
+                        scale_mlp=cached_expert["scale_mlp"],
+                        gate_mlp=cached_expert["gate_mlp"],
+                        use_gradient_checkpointing=cached_expert["use_gradient_checkpointing"],
+                        mixed_slice=mixed_slice,
+                        context_payload=context_payload,
+                    )
 
                 tokens_all[name] = updated_tokens
                 start = end
 
+        if version1_controller is not None:
+            with self._nvtx_profile_range("restore_or_finalize"):
+                tokens_all = version1_controller.complete_mot_forward(tokens_all)
         return tokens_all

@@ -1272,6 +1272,8 @@ class FastWAM(torch.nn.Module):
         expert_cache_state: Optional[FixedStepCacheState] = None,
         expert_cache_step: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if getattr(self.mot, "nvtx_profile_label", None):
+            self.mot.nvtx_profile_step = expert_cache_step
         video_pre = self.video_expert.pre_dit(
             x=latents_video,
             timestep=timestep_video,
@@ -1293,6 +1295,29 @@ class FastWAM(torch.nn.Module):
             video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
             device=video_pre["tokens"].device,
         )
+
+        attention_observer = getattr(self.mot, "action_future_attention_observer", None)
+        if attention_observer is not None:
+            if expert_cache_state is not None:
+                raise ValueError("Action-future attention capture requires expert_cache=false.")
+            attention_observer.prepare_forward(
+                video_meta=video_pre["meta"],
+                timestep_video=timestep_video,
+                timestep_action=timestep_action,
+            )
+
+        version1_controller = getattr(self.mot, "version1_sparse_controller", None)
+        if version1_controller is not None:
+            if attention_observer is not None:
+                raise RuntimeError("Version1 sparse inference cannot share the read-only attention observer")
+            if expert_cache_state is not None:
+                raise ValueError("FastWAM Joint Version1 requires expert_cache=false.")
+            version1_controller.prepare_forward(
+                step_index=expert_cache_step,
+                video_meta=video_pre["meta"],
+                timestep_video=timestep_video,
+                timestep_action=timestep_action,
+            )
 
         if expert_cache_state is not None:
             video_seq_len = int(video_pre["tokens"].shape[1])
@@ -1316,6 +1341,8 @@ class FastWAM(torch.nn.Module):
             )
             pred_video = self.video_expert.post_dit(video_tokens, video_pre)
             pred_action = self.action_expert.post_dit(action_tokens, action_pre)
+            if version1_controller is not None:
+                pred_video = version1_controller.process_video_prediction(pred_video)
             return pred_video, pred_action
 
         tokens_out = self.mot(
@@ -1346,6 +1373,8 @@ class FastWAM(torch.nn.Module):
 
         pred_video = self.video_expert.post_dit(tokens_out["video"], video_pre)
         pred_action = self.action_expert.post_dit(tokens_out["action"], action_pre)
+        if version1_controller is not None:
+            pred_video = version1_controller.process_video_prediction(pred_video)
         return pred_video, pred_action
 
     @torch.inference_mode()
