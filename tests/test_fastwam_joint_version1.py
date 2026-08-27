@@ -100,6 +100,57 @@ def test_sparse_attention_prepends_step0_condition_kv() -> None:
     torch.testing.assert_close(v[:, 98:], sparse_v)
 
 
+def test_step0_cross_attention_kv_is_reused_without_reprojection() -> None:
+    class ForbiddenProjection(nn.Module):
+        def forward(self, _x):
+            raise AssertionError("captured Step0 cross-attention K/V must not be recomputed")
+
+    experts = {}
+    for name in ("video", "action"):
+        blocks = []
+        for _ in range(30):
+            cross_attn = SimpleNamespace(
+                k=ForbiddenProjection(),
+                v=ForbiddenProjection(),
+                norm_k=ForbiddenProjection(),
+            )
+            blocks.append(SimpleNamespace(cross_attn=cross_attn))
+        experts[name] = SimpleNamespace(
+            video_attention_mask_mode="first_frame_causal" if name == "video" else None,
+            blocks=blocks,
+        )
+
+    mot = SimpleNamespace(num_layers=30, mixtures=experts)
+    controller = FastWAMJointVersion1Controller(mot=mot, num_steps=10)
+    controller.current_step = 0
+    controller._step0_context_all = {
+        name: {"context": torch.zeros((1, 5, 8))}
+        for name in ("video", "action")
+    }
+    expected = {}
+    for layer in range(30):
+        expected[layer] = {}
+        for name in ("video", "action"):
+            k = torch.randn((1, 5, 8))
+            v = torch.randn((1, 5, 8))
+            controller.capture_step0_cross_attention_kv(
+                layer_index=layer,
+                expert_name=name,
+                k=k,
+                v=v,
+            )
+            expected[layer][name] = (k, v)
+
+    controller._prepare_cross_attention_kv_cache()
+
+    cached = controller.cross_attention_kv_by_block()
+    assert controller._cross_attention_kv_reused_from_step0
+    for layer in range(30):
+        for name in ("video", "action"):
+            assert cached[layer][name][0].data_ptr() == expected[layer][name][0].data_ptr()
+            assert cached[layer][name][1].data_ptr() == expected[layer][name][1].data_ptr()
+
+
 def test_version1_fused_qkv_uses_one_shared_weight_storage() -> None:
     class SelfAttention(nn.Module):
         def __init__(self) -> None:

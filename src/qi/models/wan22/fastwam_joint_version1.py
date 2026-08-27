@@ -212,6 +212,10 @@ class FastWAMJointVersion1Controller:
         self._cross_attention_kv_by_block: tuple[
             dict[str, tuple[torch.Tensor, torch.Tensor]], ...
         ] | None = None
+        self._step0_cross_attention_kv_by_block: dict[
+            int, dict[str, tuple[torch.Tensor, torch.Tensor]]
+        ] = {}
+        self._cross_attention_kv_reused_from_step0 = False
         self.persistent_action_only = False
         self._persistent_pack_count = 0
         self._completed_steps: list[int] = []
@@ -274,6 +278,8 @@ class FastWAMJointVersion1Controller:
             self._persistent_freqs_all = None
             self._persistent_context_all = None
             self._cross_attention_kv_by_block = None
+            self._step0_cross_attention_kv_by_block.clear()
+            self._cross_attention_kv_reused_from_step0 = False
             self._persistent_pack_count = 0
             self._fixed_video_keep_positions = None
             self._fixed_joint_query_positions = None
@@ -469,9 +475,57 @@ class FastWAMJointVersion1Controller:
         return self._cross_attention_kv_by_block
 
     @torch.no_grad()
+    def capture_step0_cross_attention_kv(
+        self,
+        *,
+        layer_index: int,
+        expert_name: str,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> None:
+        """Retain the context K/V already computed by the dense Step0 block."""
+        if self.current_step != 0:
+            return
+        layer = int(layer_index)
+        name = str(expert_name)
+        if layer < 0 or layer >= 30:
+            raise ValueError(f"Invalid Version1 cross-attention block {layer}")
+        if name not in ("video", "action"):
+            raise ValueError(f"Invalid Version1 cross-attention expert {name!r}")
+        layer_cache = self._step0_cross_attention_kv_by_block.setdefault(layer, {})
+        if name in layer_cache:
+            raise RuntimeError(f"Duplicate Version1 Step0 cross-attention K/V for B{layer}/{name}")
+        if k.ndim != 3 or v.ndim != 3 or tuple(k.shape[:2]) != tuple(v.shape[:2]):
+            raise ValueError(
+                f"Invalid Version1 cross-attention K/V shape for B{layer}/{name}: "
+                f"{tuple(k.shape)}/{tuple(v.shape)}"
+            )
+        layer_cache[name] = (k.detach(), v.detach())
+
+    @torch.no_grad()
     def _prepare_cross_attention_kv_cache(self) -> None:
         if self._step0_context_all is None:
             raise RuntimeError("Version1 Step0 context payload is unavailable")
+        complete_capture = (
+            sorted(self._step0_cross_attention_kv_by_block) == list(range(30))
+            and all(
+                set(self._step0_cross_attention_kv_by_block[layer]) == {"video", "action"}
+                for layer in range(30)
+            )
+        )
+        if complete_capture:
+            self._cross_attention_kv_by_block = tuple(
+                dict(self._step0_cross_attention_kv_by_block[layer])
+                for layer in range(30)
+            )
+            self._cross_attention_kv_reused_from_step0 = True
+            return
+        if self._step0_cross_attention_kv_by_block:
+            captured = {
+                layer: sorted(values)
+                for layer, values in self._step0_cross_attention_kv_by_block.items()
+            }
+            raise RuntimeError(f"Incomplete Version1 Step0 cross-attention K/V capture: {captured}")
         cached_blocks: list[dict[str, tuple[torch.Tensor, torch.Tensor]]] = []
         for layer_index in range(30):
             layer_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -488,6 +542,7 @@ class FastWAMJointVersion1Controller:
                 )
             cached_blocks.append(layer_cache)
         self._cross_attention_kv_by_block = tuple(cached_blocks)
+        self._cross_attention_kv_reused_from_step0 = False
 
     @torch.no_grad()
     def _prepare_sparse_workspace(self) -> None:
@@ -792,6 +847,7 @@ class FastWAMJointVersion1Controller:
             "restore_full_video_tokens": not self.persistent_action_only,
             "cache_unselected_video_velocity": not self.persistent_action_only,
             "cross_attention_kv_cached": self._cross_attention_kv_by_block is not None,
+            "cross_attention_kv_reused_from_step0": self._cross_attention_kv_reused_from_step0,
             "cuda_graph_requested": self.cuda_graph,
             "cuda_graph_fallback_error": self.graph_fallback_error,
             "cuda_graph_capture_count": int(getattr(graph_manager, "capture_count", 0)),

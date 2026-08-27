@@ -140,8 +140,8 @@ class MoT(nn.Module):
             )
         return _forward(q_cat, k_cat, v_cat)
 
-    @staticmethod
     def _apply_expert_post_block(
+        self,
         block,
         residual_x: torch.Tensor,
         mixed_attn_out: torch.Tensor,
@@ -150,6 +150,8 @@ class MoT(nn.Module):
         scale_mlp: torch.Tensor,
         gate_mlp: torch.Tensor,
         context_payload: Optional[dict],
+        version1_layer_index: Optional[int] = None,
+        version1_expert_name: Optional[str] = None,
     ) -> torch.Tensor:
         x = block.gate(residual_x, gate_msa, block.self_attn.o(mixed_attn_out))
 
@@ -159,7 +161,37 @@ class MoT(nn.Module):
                 context_mask = context_payload.get("mask")
                 if context_mask is not None and context_mask.dim() == 3:
                     context_mask = context_mask.unsqueeze(1)
-                x = x + block.cross_attn(block.norm3(x), context, ctx_mask=context_mask)
+                controller = getattr(self, "version1_sparse_controller", None)
+                capture_step0_kv = bool(
+                    controller is not None
+                    and getattr(controller, "current_step", None) == 0
+                    and version1_layer_index is not None
+                    and version1_expert_name is not None
+                )
+                if capture_step0_kv:
+                    # Retain the exact context K/V consumed by dense Step0 so
+                    # sparse-workspace finalization does not project it again.
+                    cross_attn = block.cross_attn
+                    normalized_x = block.norm3(x)
+                    cross_q = cross_attn.norm_q(cross_attn.q(normalized_x))
+                    cross_k = cross_attn.norm_k(cross_attn.k(context))
+                    cross_v = cross_attn.v(context)
+                    controller.capture_step0_cross_attention_kv(
+                        layer_index=int(version1_layer_index),
+                        expert_name=str(version1_expert_name),
+                        k=cross_k,
+                        v=cross_v,
+                    )
+                    cross_output = flash_attention(
+                        q=cross_q,
+                        k=cross_k,
+                        v=cross_v,
+                        num_heads=cross_attn.num_heads,
+                        ctx_mask=context_mask,
+                    )
+                    x = x + cross_attn.o(cross_output)
+                else:
+                    x = x + block.cross_attn(block.norm3(x), context, ctx_mask=context_mask)
 
         mlp_input = modulate(block.norm2(x), shift_mlp, scale_mlp)
         x = block.gate(x, gate_mlp, block.ffn(mlp_input))
@@ -431,6 +463,8 @@ class MoT(nn.Module):
         use_gradient_checkpointing: bool,
         mixed_slice: torch.Tensor,
         context_payload: Optional[dict],
+        version1_layer_index: Optional[int] = None,
+        version1_expert_name: Optional[str] = None,
     ) -> torch.Tensor:
         """Apply post-attention computations, with optional checkpointing.
 
@@ -459,6 +493,8 @@ class MoT(nn.Module):
             _gate_mlp: torch.Tensor,
             _block=block,
             _context_payload=context_payload,
+            _version1_layer_index=version1_layer_index,
+            _version1_expert_name=version1_expert_name,
         ) -> torch.Tensor:
             return self._apply_expert_post_block(
                 block=_block,
@@ -469,6 +505,8 @@ class MoT(nn.Module):
                 scale_mlp=_scale_mlp,
                 gate_mlp=_gate_mlp,
                 context_payload=_context_payload,
+                version1_layer_index=_version1_layer_index,
+                version1_expert_name=_version1_expert_name,
             )
 
         if use_gradient_checkpointing and self.training:
@@ -1078,6 +1116,8 @@ class MoT(nn.Module):
                         use_gradient_checkpointing=cached_expert["use_gradient_checkpointing"],
                         mixed_slice=mixed_slice,
                         context_payload=context_payload,
+                        version1_layer_index=layer_idx,
+                        version1_expert_name=name,
                     )
 
                 tokens_all[name] = updated_tokens
