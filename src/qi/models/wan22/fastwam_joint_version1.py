@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from .wan_video_dit import sinusoidal_embedding_1d
+from .fastwam_step0_profile import aligned_action_future_profile_from_lse
 
 
 EPS = 1e-12
@@ -196,6 +197,13 @@ class FastWAMJointVersion1Controller:
         self.video_grid: tuple[int, int, int] | None = None
         self.plan: FastWAMJointVersion1Plan | None = None
         self._step0_profiles: dict[int, torch.Tensor] = {}
+        self._step0_profile_buffer: torch.Tensor | None = None
+        self._step0_profile_partial_workspace: torch.Tensor | None = None
+        self._step0_attention_bias_storage: torch.Tensor | None = None
+        self._step0_attention_bias: torch.Tensor | None = None
+        self._fused_step0_profile_enabled = True
+        self._fused_step0_profile_used = False
+        self._fused_step0_profile_error: str | None = None
         self._condition_kv_by_block: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._full_video_side_buffer: torch.Tensor | None = None
         self._video_keep_positions: torch.Tensor | None = None
@@ -404,6 +412,7 @@ class FastWAMJointVersion1Controller:
         num_heads: int,
         expert_order: Sequence[str],
         seq_lens: Sequence[int],
+        attention_logsumexp: torch.Tensor | None = None,
     ) -> None:
         if self.current_step != 0:
             return
@@ -427,22 +436,45 @@ class FastWAMJointVersion1Controller:
             v_cat[:, :98].detach().clone(),
         )
 
-        q_action = q_cat[:, 294:326].reshape(1, 32, int(num_heads), head_dim).permute(0, 2, 1, 3)
-        k_all = k_cat.reshape(1, 326, int(num_heads), head_dim).permute(0, 2, 1, 3)
-        logits = torch.matmul(q_action.float(), k_all.float().transpose(-1, -2)) / math.sqrt(head_dim)
-        allowed = attention_mask[294:326].to(device=logits.device, dtype=torch.bool)
-        logits = logits.masked_fill(~allowed.unsqueeze(0).unsqueeze(0), float("-inf"))
-        probability = torch.softmax(logits, dim=-1)
-        future = probability[..., 98:294].reshape(1, int(num_heads), 32, 2, 98)
-        head_mean = future.mean(dim=1)[0]
-        aligned = torch.stack(
-            [
-                head_mean[0:16, 0].mean(dim=0),
-                head_mean[16:32, 1].mean(dim=0),
-            ]
-        )
-        if not bool(torch.isfinite(aligned).all()) or bool((aligned < 0).any()):
-            raise RuntimeError(f"Invalid Version1 profile at B{block}")
+        aligned = None
+        if attention_logsumexp is not None and self._fused_step0_profile_enabled:
+            try:
+                if self._step0_profile_buffer is None:
+                    self._step0_profile_buffer = torch.empty(
+                        (30, 2, 98), dtype=torch.float32, device=q_cat.device
+                    )
+                    self._step0_profile_partial_workspace = torch.empty(
+                        (2, 7, 6, 16), dtype=torch.float32, device=q_cat.device
+                    )
+                if self._step0_profile_partial_workspace is None:
+                    raise RuntimeError("Fused Step0 profile workspace is unavailable")
+                aligned = aligned_action_future_profile_from_lse(
+                    q_cat=q_cat,
+                    k_cat=k_cat,
+                    attention_logsumexp=attention_logsumexp,
+                    partial_workspace=self._step0_profile_partial_workspace,
+                    output=self._step0_profile_buffer[block],
+                )
+                self._fused_step0_profile_used = True
+            except Exception as exc:
+                self._fused_step0_profile_enabled = False
+                self._fused_step0_profile_error = f"{type(exc).__name__}: {exc}"
+                aligned = None
+        if aligned is None:
+            q_action = q_cat[:, 294:326].reshape(1, 32, int(num_heads), head_dim).permute(0, 2, 1, 3)
+            k_all = k_cat.reshape(1, 326, int(num_heads), head_dim).permute(0, 2, 1, 3)
+            logits = torch.matmul(q_action.float(), k_all.float().transpose(-1, -2)) / math.sqrt(head_dim)
+            allowed = attention_mask[294:326].to(device=logits.device, dtype=torch.bool)
+            logits = logits.masked_fill(~allowed.unsqueeze(0).unsqueeze(0), float("-inf"))
+            probability = torch.softmax(logits, dim=-1)
+            future = probability[..., 98:294].reshape(1, int(num_heads), 32, 2, 98)
+            head_mean = future.mean(dim=1)[0]
+            aligned = torch.stack(
+                [
+                    head_mean[0:16, 0].mean(dim=0),
+                    head_mean[16:32, 1].mean(dim=0),
+                ]
+            )
         self._step0_profiles[block] = aligned.detach()
 
     def prepend_condition_kv(
@@ -848,6 +880,9 @@ class FastWAMJointVersion1Controller:
             "cache_unselected_video_velocity": not self.persistent_action_only,
             "cross_attention_kv_cached": self._cross_attention_kv_by_block is not None,
             "cross_attention_kv_reused_from_step0": self._cross_attention_kv_reused_from_step0,
+            "fused_step0_profile_enabled": self._fused_step0_profile_enabled,
+            "fused_step0_profile_used": self._fused_step0_profile_used,
+            "fused_step0_profile_error": self._fused_step0_profile_error,
             "cuda_graph_requested": self.cuda_graph,
             "cuda_graph_fallback_error": self.graph_fallback_error,
             "cuda_graph_capture_count": int(getattr(graph_manager, "capture_count", 0)),

@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .fastwam_step0_profile import efficient_attention_with_lse
 from .wan_video_dit import flash_attention, modulate, rope_apply
 from qi.utils.logging_config import get_logger
 
@@ -1063,13 +1064,39 @@ class MoT(nn.Module):
                     f"mask={tuple(attention_mask.shape)} vs Q/K={(query_seq, key_value_seq)}"
                 )
 
+            attention_logsumexp = None
             with self._nvtx_profile_range(f"B{layer_idx:02d}/attention"):
-                mixed = self._mixed_attention(
-                    q_cat=q_cat,
-                    k_cat=k_cat,
-                    v_cat=v_cat,
-                    attention_mask=attention_mask,
-                )
+                if (
+                    version1_controller is not None
+                    and version1_controller.current_step == 0
+                    and version1_controller._fused_step0_profile_enabled
+                ):
+                    try:
+                        mixed, attention_logsumexp = efficient_attention_with_lse(
+                            q_cat=q_cat,
+                            k_cat=k_cat,
+                            v_cat=v_cat,
+                            attention_mask=attention_mask,
+                            num_heads=self.num_heads,
+                            controller=version1_controller,
+                        )
+                    except Exception as exc:
+                        version1_controller._fused_step0_profile_enabled = False
+                        if version1_controller._fused_step0_profile_error is None:
+                            version1_controller._fused_step0_profile_error = f"{type(exc).__name__}: {exc}"
+                        mixed = self._mixed_attention(
+                            q_cat=q_cat,
+                            k_cat=k_cat,
+                            v_cat=v_cat,
+                            attention_mask=attention_mask,
+                        )
+                else:
+                    mixed = self._mixed_attention(
+                        q_cat=q_cat,
+                        k_cat=k_cat,
+                        v_cat=v_cat,
+                        attention_mask=attention_mask,
+                    )
             if version1_controller is not None:
                 with self._nvtx_profile_range(f"B{layer_idx:02d}/profile"):
                     version1_controller.observe_dense_block(
@@ -1081,6 +1108,7 @@ class MoT(nn.Module):
                         num_heads=self.num_heads,
                         expert_order=self.expert_order,
                         seq_lens=seq_lens,
+                        attention_logsumexp=attention_logsumexp,
                     )
             observer = getattr(self, "action_future_attention_observer", None)
             if observer is not None:
