@@ -165,6 +165,7 @@ class FastWAMJointVersion1Controller:
         stable_token_count: int = 12,
         stable_cv_penalty: float = 1.0,
         velocity_cache: bool = True,
+        torch_compile: bool = True,
         cuda_graph: bool = True,
     ) -> None:
         self.mot = mot
@@ -174,7 +175,9 @@ class FastWAMJointVersion1Controller:
         self.stable_token_count = int(stable_token_count)
         self.stable_cv_penalty = float(stable_cv_penalty)
         self.velocity_cache = bool(velocity_cache)
+        self.torch_compile = bool(torch_compile)
         self.cuda_graph = bool(cuda_graph)
+        self.torch_compile_fallback_error: str | None = None
         self.graph_fallback_error: str | None = None
         if int(getattr(mot, "num_layers", -1)) != 30:
             raise ValueError("FastWAM Joint Version1 requires exactly 30 MoT blocks")
@@ -624,11 +627,6 @@ class FastWAMJointVersion1Controller:
             persistent_context[name] = packed_payload
         self._persistent_context_all = persistent_context
         self._prepare_cross_attention_kv_cache()
-        if self.cuda_graph and torch.cuda.is_available():
-            from .fastwam_sparse_graph import FastWAMSparseGraphManager
-
-            if getattr(self.mot, "_version1_sparse_graph_manager", None) is None:
-                self.mot._version1_sparse_graph_manager = FastWAMSparseGraphManager(self.mot)
 
     @torch.no_grad()
     def pack_persistent_video_state(self, latents_video: torch.Tensor) -> torch.Tensor:
@@ -883,12 +881,16 @@ class FastWAMJointVersion1Controller:
             "fused_step0_profile_enabled": self._fused_step0_profile_enabled,
             "fused_step0_profile_used": self._fused_step0_profile_used,
             "fused_step0_profile_error": self._fused_step0_profile_error,
+            "torch_compile_requested": self.torch_compile,
+            "torch_compile_boundary": (
+                "step1_N_complete_B0_B29_sparse_stack" if self.torch_compile else None
+            ),
+            "torch_compile_fallback_error": self.torch_compile_fallback_error,
             "cuda_graph_requested": self.cuda_graph,
             "cuda_graph_fallback_error": self.graph_fallback_error,
             "cuda_graph_capture_count": int(getattr(graph_manager, "capture_count", 0)),
             "cuda_graph_replay_count": int(getattr(graph_manager, "replay_count", 0)),
             "cuda_graph_capture_validation": getattr(graph_manager, "capture_validation", None),
-            "compiled_ffn_fallback_error": getattr(self.mot, "_version1_sparse_ffn_error", None),
             "velocity_cache": self.velocity_cache,
             "velocity_replaced_elements": self._velocity_replaced_elements,
         }

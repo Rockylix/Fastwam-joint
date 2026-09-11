@@ -33,14 +33,6 @@ def _version1_sparse_ffn_impl(
     return x + gate_mlp * output
 
 
-_version1_sparse_ffn = torch.compile(
-    _version1_sparse_ffn_impl,
-    fullgraph=True,
-    dynamic=False,
-    mode="default",
-)
-
-
 class MoT(nn.Module):
     def __init__(
         self,
@@ -241,28 +233,6 @@ class MoT(nn.Module):
             and block.ffn[0].bias is not None
             and block.ffn[2].bias is not None
         ):
-            if getattr(self, "_version1_sparse_ffn_enabled", True):
-                try:
-                    result = _version1_sparse_ffn(
-                        x,
-                        gate_mlp,
-                        shift_mlp,
-                        scale_mlp,
-                        block.ffn[0].weight,
-                        block.ffn[0].bias,
-                        block.ffn[2].weight,
-                        block.ffn[2].bias,
-                        float(block.norm2.eps),
-                    )
-                    self._version1_sparse_ffn_enabled = True
-                    return result
-                except Exception as exc:
-                    self._version1_sparse_ffn_enabled = False
-                    self._version1_sparse_ffn_error = f"{type(exc).__name__}: {exc}"
-                    logger.warning(
-                        "Version1 compiled FFN failed; using eager FFN for this model: %s",
-                        exc,
-                    )
             return _version1_sparse_ffn_impl(
                 x,
                 gate_mlp,
@@ -402,8 +372,10 @@ class MoT(nn.Module):
         # Version1 BF16 QKV: use one wide GEMM so small-M sparse inputs expose
         # enough N tiles to occupy the GPU and avoid two kernel launches.
         sa = block.self_attn
-        used_version1_fused_qkv = version1_fused_qkv and self._prepare_version1_fused_qkv(sa)
+        used_version1_fused_qkv = bool(version1_fused_qkv)
         if used_version1_fused_qkv:
+            if not hasattr(sa, "_version1_fused_qkv_weight"):
+                raise RuntimeError("Version1 fused QKV was not prepared before sparse execution")
             qkv = F.linear(
                 attn_input,
                 sa._version1_fused_qkv_weight,
@@ -765,6 +737,29 @@ class MoT(nn.Module):
             if manager is not None:
                 manager.reset()
 
+    def version1_sparse_body(self, *, torch_compile: bool):
+        """Return the eager or whole-stack compiled fixed-shape sparse body.
+
+        Step0 remains eager because it profiles attention and builds request
+        caches.  For Step1-N, the compile boundary spans the complete B0-B29
+        sparse Transformer stack, matching the Edge Version1 methodology.
+        """
+        if not torch_compile:
+            return self._forward_version1_sparse_body
+        generation = int(getattr(self, "_version1_sparse_kernel_generation", 0))
+        compiled = getattr(self, "_version1_compiled_sparse_body", None)
+        compiled_generation = getattr(self, "_version1_compiled_sparse_body_generation", None)
+        if compiled is None or compiled_generation != generation:
+            compiled = torch.compile(
+                self._forward_version1_sparse_body,
+                fullgraph=True,
+                dynamic=False,
+                mode=None,
+            )
+            self._version1_compiled_sparse_body = compiled
+            self._version1_compiled_sparse_body_generation = generation
+        return compiled
+
     def _forward_version1_sparse_body(
         self,
         *,
@@ -901,6 +896,11 @@ class MoT(nn.Module):
         self.prepare_version1_sparse_kernels()
         condition_kv = controller.condition_kv_by_block()
         cross_attention_kv = controller.cross_attention_kv_by_block()
+        compile_enabled = bool(
+            getattr(controller, "torch_compile", False)
+            and getattr(controller, "torch_compile_fallback_error", None) is None
+        )
+        body_fn = self.version1_sparse_body(torch_compile=compile_enabled)
         tokens_all = None
         if (
             controller.cuda_graph
@@ -910,8 +910,14 @@ class MoT(nn.Module):
             from .fastwam_sparse_graph import FastWAMSparseGraphManager
 
             manager = getattr(self, "_version1_sparse_graph_manager", None)
-            if manager is None:
-                manager = FastWAMSparseGraphManager(self)
+            if manager is None or manager.body_fn is not body_fn:
+                if manager is not None:
+                    manager.reset()
+                manager = FastWAMSparseGraphManager(
+                    self,
+                    body_fn=body_fn,
+                    backend_signature=("whole_stack_compile" if compile_enabled else "eager"),
+                )
                 self._version1_sparse_graph_manager = manager
             try:
                 capture_count = manager.capture_count
@@ -937,15 +943,23 @@ class MoT(nn.Module):
                     pass
                 manager.reset(clear_diagnostics=False)
         if tokens_all is None:
-            tokens_all = self._forward_version1_sparse_body(
-                embeds_all=embeds_all,
-                attention_mask=attention_mask,
-                freqs_all=freqs_all,
-                context_all=context_all,
-                t_mod_all=t_mod_all,
-                condition_kv_by_block=condition_kv,
-                cross_attention_kv_by_block=cross_attention_kv,
-            )
+            body_kwargs = {
+                "embeds_all": embeds_all,
+                "attention_mask": attention_mask,
+                "freqs_all": freqs_all,
+                "context_all": context_all,
+                "t_mod_all": t_mod_all,
+                "condition_kv_by_block": condition_kv,
+                "cross_attention_kv_by_block": cross_attention_kv,
+            }
+            try:
+                tokens_all = body_fn(**body_kwargs)
+            except RuntimeError as exc:
+                if not compile_enabled:
+                    raise
+                controller.torch_compile_fallback_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Version1 whole-stack compile failed; using eager sparse body: %s", exc)
+                tokens_all = self._forward_version1_sparse_body(**body_kwargs)
         if bool(getattr(controller, "persistent_action_only", False)):
             return tokens_all
         with self._nvtx_profile_range("restore"):

@@ -28,6 +28,7 @@ Once the container is set up, follow [common.md](common.md) to download the requ
 | Guide | Notes |
 |-------|-------|
 | [RoboTwin Evaluation](robotwin.md) | Covers submodule setup, asset preparation, and the benchmark manager workflow |
+| [FastWAMJoint Sparse Inference](fastwam_joint_sparse_cn.md) | Current Core19 + Stable12 configuration, persistent sparse execution, compile and CUDA Graph |
 
 ## 1.3 Real-Robot Deployment
 

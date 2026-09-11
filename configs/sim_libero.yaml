@@ -61,6 +61,7 @@ EVALUATION:
     stable_token_count: 12
     stable_cv_penalty: 1.0
     velocity_cache: true
+    torch_compile: true
     cuda_graph: true
     capture:
       enabled: false

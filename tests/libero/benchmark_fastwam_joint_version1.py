@@ -74,6 +74,7 @@ def main() -> None:
     parser.add_argument("--core-token-count", type=int, default=19)
     parser.add_argument("--stable-token-count", type=int, default=12)
     parser.add_argument("--stable-cv-penalty", type=float, default=1.0)
+    parser.add_argument("--sparse-torch-compile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--sparse-cuda-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--validate-sparse-graph", action="store_true")
     parser.add_argument("--profile-mode", choices=("none", "dense", "version1"), default="none")
@@ -166,6 +167,7 @@ def main() -> None:
                 stable_token_count=args.stable_token_count,
                 stable_cv_penalty=args.stable_cv_penalty,
                 velocity_cache=bool(cfg.EVALUATION.version1.velocity_cache),
+                torch_compile=args.sparse_torch_compile,
                 cuda_graph=graph_enabled,
             )
             with controller:
@@ -210,6 +212,7 @@ def main() -> None:
             "core_token_count": args.core_token_count,
             "stable_token_count": args.stable_token_count,
             "sparse_cuda_graph": args.sparse_cuda_graph,
+            "sparse_torch_compile": args.sparse_torch_compile,
             "sparse_graph_capture_validation": getattr(graph_manager, "capture_validation", None),
             "sparse_graph_capture_count": int(getattr(graph_manager, "capture_count", 0)),
             "sparse_graph_replay_count": int(getattr(graph_manager, "replay_count", 0)),
@@ -274,6 +277,7 @@ def main() -> None:
         "core_token_count": args.core_token_count,
         "stable_token_count": args.stable_token_count,
         "sparse_cuda_graph": args.sparse_cuda_graph,
+        "sparse_torch_compile": args.sparse_torch_compile,
         "sparse_graph_validation": graph_validation,
         "sparse_graph_capture_validation": getattr(graph_manager, "capture_validation", None),
         "sparse_graph_capture_count": int(getattr(graph_manager, "capture_count", 0)),

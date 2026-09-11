@@ -59,8 +59,16 @@ def _copy_tree(destination: Any, source: Any) -> None:
 class FastWAMSparseGraphManager:
     """Model-owned CUDA Graph for the pure fixed-shape Version1 sparse body."""
 
-    def __init__(self, mot: Any) -> None:
+    def __init__(
+        self,
+        mot: Any,
+        *,
+        body_fn: Any | None = None,
+        backend_signature: str = "eager",
+    ) -> None:
         self.mot = mot
+        self.body_fn = body_fn if body_fn is not None else mot._forward_version1_sparse_body
+        self.backend_signature = str(backend_signature)
         self.graph: torch.cuda.CUDAGraph | None = None
         self.signature: Any = None
         self.static_embeds: Dict[str, torch.Tensor] | None = None
@@ -122,6 +130,7 @@ class FastWAMSparseGraphManager:
             torch.is_grad_enabled(),
             torch.is_inference_mode_enabled(),
             "fastwam-version1-sparse-body-v2-cross-kv",
+            self.backend_signature,
             int(getattr(self.mot, "_version1_sparse_kernel_generation", 0)),
         )
 
@@ -133,7 +142,7 @@ class FastWAMSparseGraphManager:
         assert self.static_t_mod is not None
         assert self.static_condition_kv is not None
         assert self.static_cross_attention_kv is not None
-        return self.mot._forward_version1_sparse_body(
+        return self.body_fn(
             embeds_all=self.static_embeds,
             attention_mask=self.static_attention_mask,
             freqs_all=self.static_freqs,

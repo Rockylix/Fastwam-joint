@@ -464,6 +464,7 @@ def _predict_action_chunk(
                 stable_token_count=int(version1_cfg.get("stable_token_count", 12)),
                 stable_cv_penalty=float(version1_cfg.get("stable_cv_penalty", 1.0)),
                 velocity_cache=bool(version1_cfg.get("velocity_cache", True)),
+                torch_compile=bool(version1_cfg.get("torch_compile", True)),
                 cuda_graph=bool(version1_cfg.get("cuda_graph", True)),
             )
             with controller:
