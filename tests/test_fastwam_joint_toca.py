@@ -17,6 +17,14 @@ def test_toca_alternating_schedule_and_layer_budget() -> None:
     assert controller.fresh_count(0) > controller.fresh_count(29)
     controller.prepare_forward(step_index=1, video_meta={"tokens_per_frame": 98, "grid_size": (3, 7, 14)})
     assert not controller.is_dense_step()
+    observed = []
+    for step in range(10):
+        controller.prepare_forward(
+            step_index=step,
+            video_meta={"tokens_per_frame": 98, "grid_size": (3, 7, 14)},
+        )
+        observed.append("D" if controller.is_dense_step() else "C")
+    assert observed == ["D", "C", "C", "D", "C", "C", "D", "C", "C", "D"]
 
 
 def test_toca_context_is_request_scoped() -> None:

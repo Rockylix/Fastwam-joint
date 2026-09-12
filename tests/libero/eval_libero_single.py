@@ -558,6 +558,8 @@ def _predict_action_chunk(
             controller = FastWAMJointToCaController(
                 model.mot,
                 num_steps=num_inference_steps,
+                forced_activation_cycle=int(toca_cfg.get("forced_activation_cycle", 3)),
+                force_final_dense=bool(toca_cfg.get("force_final_dense", True)),
                 fresh_ratio=float(toca_cfg.get("fresh_ratio", 0.25)),
                 layer_slope=float(toca_cfg.get("layer_slope", 0.5)),
                 age_weight=float(toca_cfg.get("age_weight", 0.25)),

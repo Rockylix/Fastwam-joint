@@ -71,6 +71,8 @@ EVALUATION:
 
   toca_future:
     enabled: false
+    forced_activation_cycle: 3
+    force_final_dense: true
     fresh_ratio: 0.25
     layer_slope: 0.5
     age_weight: 0.25
