@@ -13,10 +13,19 @@ class ToCaStats:
     cached_forwards: int
     dense_rows: int
     recomputed_rows: int
+    cached_attention_query_rows: int
+    cached_key_value_rows: int
+    cached_mlp_rows: int
 
 
 class FastWAMJointToCaController:
-    """D/C alternating ToCa; L0/action stay live and only future rows are reused."""
+    """Future-only ToCa with Edge-style attention/MLP module caches.
+
+    Dense steps cache the future-token attention-side residual (joint
+    self-attention plus text cross-attention) and the MLP residual separately.
+    Cached steps keep full video/action K/V, recompute attention only for L0 and
+    action queries, and refresh the MLP only for selected future rows.
+    """
 
     def __init__(
         self,
@@ -49,14 +58,21 @@ class FastWAMJointToCaController:
         self.step: int | None = None
         self.video_tokens_per_frame: int | None = None
         self.future_positions: torch.Tensor | None = None
-        self.residual_cache: dict[int, torch.Tensor] = {}
+        self.attention_residual_cache: dict[int, torch.Tensor] = {}
+        self.mlp_residual_cache: dict[int, torch.Tensor] = {}
         self.score_cache: dict[int, torch.Tensor] = {}
         self.age_cache: dict[int, torch.Tensor] = {}
-        self._layer_inputs: dict[int, torch.Tensor] = {}
+        self.selection_plan: dict[tuple[int, int], torch.Tensor] = {}
+        self.global_row_plan: dict[tuple[int, int], torch.Tensor] = {}
+        self.action_rows: torch.Tensor | None = None
+        self._dense_layers_recorded: set[int] = set()
         self._dense_forwards = 0
         self._cached_forwards = 0
         self._dense_rows = 0
         self._recomputed_rows = 0
+        self._cached_attention_query_rows = 0
+        self._cached_key_value_rows = 0
+        self._cached_mlp_rows = 0
 
     def __enter__(self):
         if getattr(self.mot, "toca_controller", None) is not None:
@@ -102,7 +118,26 @@ class FastWAMJointToCaController:
 
     def begin_dense_layer(self, layer: int, tokens: dict[str, torch.Tensor]) -> None:
         self._ensure_layout(tokens["video"])
-        self._layer_inputs[int(layer)] = tokens["video"].detach()
+
+    def record_dense_video_layer(
+        self,
+        layer: int,
+        block_input: torch.Tensor,
+        attention_output: torch.Tensor,
+        block_output: torch.Tensor,
+    ) -> None:
+        """Cache Edge-style future attention and MLP residuals."""
+        future = self.future_positions
+        if future is None:
+            raise RuntimeError("ToCa future layout is unavailable")
+        layer = int(layer)
+        self.attention_residual_cache[layer] = (
+            attention_output - block_input
+        ).index_select(1, future).detach().clone()
+        self.mlp_residual_cache[layer] = (
+            block_output - attention_output
+        ).index_select(1, future).detach().clone()
+        self._dense_layers_recorded.add(layer)
 
     @staticmethod
     def _incoming_score(
@@ -142,19 +177,94 @@ class FastWAMJointToCaController:
             future_global=self.future_positions,
         )
 
+    def dense_attention(
+        self,
+        layer: int,
+        q_cat: torch.Tensor,
+        k_cat: torch.Tensor,
+        v_cat: torch.Tensor,
+        attention_mask: torch.Tensor,
+        *,
+        num_heads: int,
+        video_seq_len: int,
+    ) -> torch.Tensor:
+        if self.future_positions is None:
+            raise RuntimeError("ToCa future layout is unavailable")
+        if video_seq_len != 294:
+            raise ValueError("ToCa expects 294 video tokens")
+        from .fastwam_joint_toca_attention import joint_attention_score
+
+        output, score = joint_attention_score(
+            q_cat,
+            k_cat,
+            v_cat,
+            attention_mask,
+            self.future_positions,
+            num_heads=num_heads,
+        )
+        self.score_cache[int(layer)] = score.detach()
+        return output
+
     def finish_dense_layer(self, layer: int, tokens: dict[str, torch.Tensor]) -> None:
         future = self.future_positions
+        layer = int(layer)
         if future is None:
             raise RuntimeError("ToCa future layout is unavailable")
-        before = self._layer_inputs.pop(int(layer))
-        self.residual_cache[int(layer)] = (
-            tokens["video"] - before
-        ).index_select(1, future).detach().clone()
-        self.age_cache[int(layer)] = torch.zeros(len(future), device=future.device)
+        if layer not in self._dense_layers_recorded:
+            raise RuntimeError(f"Dense ToCa layer {layer} did not record module residuals")
+        self.age_cache[layer] = torch.zeros(len(future), device=future.device)
 
     def finish_dense_forward(self, total_rows: int) -> None:
+        if len(self._dense_layers_recorded) != self.mot.num_layers:
+            raise RuntimeError(
+                f"Expected {self.mot.num_layers} dense ToCa module caches, "
+                f"got {len(self._dense_layers_recorded)}"
+            )
+        self._dense_layers_recorded.clear()
         self._dense_forwards += 1
         self._dense_rows += int(total_rows) * self.mot.num_layers
+        self._build_selection_plan(total_rows)
+
+    def _is_dense_index(self, step: int) -> bool:
+        return step in self.dense_steps or (self.force_final_dense and step == self.num_steps - 1)
+
+    def _build_selection_plan(self, total_rows: int) -> None:
+        if self.step is None or self.future_positions is None or self.video_tokens_per_frame is None:
+            raise RuntimeError("ToCa cannot plan rows before layout initialization")
+        self.selection_plan.clear()
+        self.global_row_plan.clear()
+        video_len = 3 * self.video_tokens_per_frame
+        action_len = int(total_rows) - video_len
+        device = self.future_positions.device
+        l0 = torch.arange(self.video_tokens_per_frame, device=device)
+        self.action_rows = torch.arange(action_len, device=device)
+        scores = torch.stack([self.score_cache[layer].float() for layer in range(self.mot.num_layers)])
+        normalized = torch.nn.functional.normalize(scores, dim=1)
+        ages = torch.zeros_like(normalized)
+        fresh_counts = [self.fresh_count(layer) for layer in range(self.mot.num_layers)]
+        for cached_step in range(self.step + 1, self.num_steps):
+            if self._is_dense_index(cached_step):
+                break
+            importance = normalized + self.age_weight * ages / 2.0
+            ranked = importance.argsort(dim=1, descending=True, stable=True)
+            next_ages = ages + 1
+            for layer in range(self.mot.num_layers):
+                # Query rows need not be spatially sorted: mask, RoPE, output
+                # scatter and per-token modulation all use this same index.
+                # Retaining importance order removes one GPU sort per layer.
+                relative = ranked[layer, : fresh_counts[layer]]
+                next_ages[layer].index_fill_(0, relative, 0)
+                video_rows = torch.cat((l0, self.future_positions.index_select(0, relative)))
+                self.selection_plan[cached_step, layer] = video_rows
+                # Only protected L0 and action rows issue live attention queries.
+                # Future rows retain current K/V but reuse their attention-side
+                # residual; selected future rows are refreshed by the MLP only.
+                self.global_row_plan[cached_step, layer] = torch.cat(
+                    (l0, self.action_rows + video_len)
+                )
+            ages = next_ages
+        for layer in range(self.mot.num_layers):
+            self.age_cache[layer] = ages[layer]
 
     def fresh_count(self, layer: int) -> int:
         future_count = len(self.future_positions)
@@ -167,15 +277,9 @@ class FastWAMJointToCaController:
     def select_video_rows(self, layer: int) -> torch.Tensor:
         if self.future_positions is None or self.video_tokens_per_frame is None:
             raise RuntimeError("ToCa layout is unavailable")
-        score = self.score_cache[int(layer)].float()
-        age = self.age_cache[int(layer)]
-        importance = torch.nn.functional.normalize(score, dim=0) + self.age_weight * age / 2.0
-        relative = importance.argsort(descending=True, stable=True)[: self.fresh_count(layer)]
-        next_age = age + 1
-        next_age.index_fill_(0, relative, 0)
-        self.age_cache[int(layer)] = next_age
-        l0 = torch.arange(self.video_tokens_per_frame, device=relative.device)
-        return torch.cat((l0, self.future_positions.index_select(0, relative))).sort().values
+        if self.step is None or (self.step, int(layer)) not in self.selection_plan:
+            raise RuntimeError("ToCa cached-row plan is unavailable")
+        return self.selection_plan[self.step, int(layer)]
 
     @staticmethod
     def _slice_sequence(value: torch.Tensor, indices: torch.Tensor, full_length: int) -> torch.Tensor:
@@ -188,9 +292,11 @@ class FastWAMJointToCaController:
         self._ensure_layout(tokens["video"])
         video_len = tokens["video"].shape[1]
         action_len = tokens["action"].shape[1]
+        if self.action_rows is None or len(self.action_rows) != action_len:
+            raise RuntimeError("ToCa action-row plan does not match the current request")
         for layer in range(mot.num_layers):
             video_rows = self.select_video_rows(layer)
-            selected_global = torch.cat((video_rows, torch.arange(action_len, device=video_rows.device) + video_len))
+            selected_global = self.global_row_plan[self.step, layer]
             q_chunks, k_chunks, v_chunks, cache = [], [], [], {}
             for name in mot.expert_order:
                 expert = mot.mixtures[name]
@@ -198,7 +304,9 @@ class FastWAMJointToCaController:
                 x = tokens[name]
                 freqs = freqs_all[name]
                 t_mod = t_mod_all[name]
-                rows = video_rows if name == "video" else torch.arange(x.shape[1], device=x.device)
+                # Edge-style ToCa: future tokens remain present as K/V but do
+                # not issue live attention queries on cached steps.
+                rows = video_rows[: self.video_tokens_per_frame] if name == "video" else self.action_rows
                 shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mot._split_modulation(block, t_mod)
                 attn_input = mot._slice_modulation_input(block.norm1(x), shift_msa, scale_msa)
                 sa = block.self_attn
@@ -218,29 +326,90 @@ class FastWAMJointToCaController:
                 block, x, rows, gate_msa, shift_mlp, scale_mlp, gate_mlp = cache[name]
                 count = q.shape[1]
                 gate_msa_s = self._slice_sequence(gate_msa, rows, x.shape[1])
-                shift_mlp_s = self._slice_sequence(shift_mlp, rows, x.shape[1])
-                scale_mlp_s = self._slice_sequence(scale_mlp, rows, x.shape[1])
-                gate_mlp_s = self._slice_sequence(gate_mlp, rows, x.shape[1])
                 payload = context_all.get(name)
                 if payload is not None and payload.get("mask") is not None:
                     payload = dict(payload)
                     payload["mask"] = self._slice_sequence(payload["mask"], rows, x.shape[1])
-                updated = mot._apply_expert_post_block(
-                    block, x.index_select(1, rows), mixed[:, start:start + count], gate_msa_s,
-                    shift_mlp_s, scale_mlp_s, gate_mlp_s, payload,
+                live_attention = mot._apply_expert_attention_side(
+                    block,
+                    x.index_select(1, rows),
+                    mixed[:, start:start + count],
+                    gate_msa_s,
+                    payload,
                 )
                 start += count
                 if name == "video":
-                    output = x + torch.zeros_like(x)
                     future = self.future_positions
-                    output[:, future] = x[:, future] + self.residual_cache[layer]
-                    output.index_copy_(1, rows, updated)
+                    if future is None:
+                        raise RuntimeError("ToCa future layout is unavailable")
+                    attention_state = torch.empty_like(x)
+                    attention_state.index_copy_(1, rows, live_attention)
+                    attention_state.index_copy_(
+                        1,
+                        future,
+                        x.index_select(1, future) + self.attention_residual_cache[layer],
+                    )
+
+                    # L0 always runs the MLP. Only the selected future rows
+                    # refresh their MLP residual; all other future rows reuse
+                    # the most recently cached module output.
+                    mlp_rows = video_rows
+                    shift_mlp_s = self._slice_sequence(shift_mlp, mlp_rows, x.shape[1])
+                    scale_mlp_s = self._slice_sequence(scale_mlp, mlp_rows, x.shape[1])
+                    gate_mlp_s = self._slice_sequence(gate_mlp, mlp_rows, x.shape[1])
+                    mlp_input_state = attention_state.index_select(1, mlp_rows)
+                    updated = mot._apply_expert_mlp_side(
+                        block,
+                        mlp_input_state,
+                        shift_mlp_s,
+                        scale_mlp_s,
+                        gate_mlp_s,
+                    )
+                    selected_future = mlp_rows[self.video_tokens_per_frame :]
+                    selected_relative = selected_future - self.video_tokens_per_frame
+                    fresh_mlp = (
+                        updated[:, self.video_tokens_per_frame :]
+                        - mlp_input_state[:, self.video_tokens_per_frame :]
+                    )
+                    self.mlp_residual_cache[layer].index_copy_(
+                        1,
+                        selected_relative,
+                        fresh_mlp.detach(),
+                    )
+
+                    output = torch.empty_like(x)
+                    output.index_copy_(1, rows, updated[:, : self.video_tokens_per_frame])
+                    output.index_copy_(
+                        1,
+                        future,
+                        attention_state.index_select(1, future) + self.mlp_residual_cache[layer],
+                    )
                     tokens[name] = output
                 else:
-                    tokens[name] = updated
+                    shift_mlp_s = self._slice_sequence(shift_mlp, rows, x.shape[1])
+                    scale_mlp_s = self._slice_sequence(scale_mlp, rows, x.shape[1])
+                    gate_mlp_s = self._slice_sequence(gate_mlp, rows, x.shape[1])
+                    tokens[name] = mot._apply_expert_mlp_side(
+                        block,
+                        live_attention,
+                        shift_mlp_s,
+                        scale_mlp_s,
+                        gate_mlp_s,
+                    )
             self._recomputed_rows += int(len(video_rows) + action_len)
+            self._cached_attention_query_rows += int(self.video_tokens_per_frame + action_len)
+            self._cached_key_value_rows += int(video_len + action_len)
+            self._cached_mlp_rows += int(len(video_rows) + action_len)
         self._cached_forwards += 1
         return tokens
 
     def stats(self) -> ToCaStats:
-        return ToCaStats(self._dense_forwards, self._cached_forwards, self._dense_rows, self._recomputed_rows)
+        return ToCaStats(
+            self._dense_forwards,
+            self._cached_forwards,
+            self._dense_rows,
+            self._recomputed_rows,
+            self._cached_attention_query_rows,
+            self._cached_key_value_rows,
+            self._cached_mlp_rows,
+        )

@@ -38,6 +38,7 @@ from libero_utils import LIBERO_ENV_RESOLUTION, get_libero_dummy_action, get_lib
 from qi.datasets.lerobot.processors.fastwam_processor import FastWAMProcessor  # noqa: E402
 from qi.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT  # noqa: E402
 from qi.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json  # noqa: E402
+from qi.models.wan22.fastwam_joint_toca import FastWAMJointToCaController  # noqa: E402
 from qi.models.wan22.fastwam_joint_version1 import FastWAMJointVersion1Controller  # noqa: E402
 from qi.utils.pytorch_utils import set_global_seed  # noqa: E402
 
@@ -76,7 +77,8 @@ def main() -> None:
     parser.add_argument("--stable-cv-penalty", type=float, default=1.0)
     parser.add_argument("--sparse-cuda-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--validate-sparse-graph", action="store_true")
-    parser.add_argument("--profile-mode", choices=("none", "dense", "version1"), default="none")
+    parser.add_argument("--compare-mode", choices=("version1", "toca"), default="version1")
+    parser.add_argument("--profile-mode", choices=("none", "dense", "version1", "toca"), default="none")
     parser.add_argument("--profile-warmups", type=int, default=2)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -170,6 +172,19 @@ def main() -> None:
             )
             with controller:
                 prediction = model.infer_action(**infer_kwargs)
+        elif mode == "toca":
+            controller = FastWAMJointToCaController(
+                model.mot,
+                num_steps=args.num_inference_steps,
+                dense_steps=[0, 4, 9],
+                forced_activation_cycle=3,
+                force_final_dense=True,
+                fresh_ratio=0.25,
+                layer_slope=0.5,
+                age_weight=0.25,
+            )
+            with controller:
+                prediction = model.infer_action(**infer_kwargs)
         else:
             raise ValueError(mode)
         torch.cuda.synchronize()
@@ -181,11 +196,11 @@ def main() -> None:
             elapsed, _ = run(args.profile_mode)
             warmup_s.append(float(elapsed))
 
-        profile_label = (
-            "dense"
-            if args.profile_mode == "dense"
-            else f"version1_k{args.core_token_count + args.stable_token_count}"
-        )
+        profile_label = {
+            "dense": "dense",
+            "version1": f"version1_k{args.core_token_count + args.stable_token_count}",
+            "toca": "toca_3d7c_r025_joint",
+        }[args.profile_mode]
         model.mot.nvtx_profile_label = profile_label
         torch.cuda.cudart().cudaProfilerStart()
         torch.cuda.nvtx.range_push(f"FASTWAM_PROFILE/{profile_label}")
@@ -240,23 +255,75 @@ def main() -> None:
         graph_validation = _action_metrics(eager_sparse_action, graph_sparse_action)
 
     # The two cold calls initialize all common model, VAE, text, and attention kernels.
+    comparison_mode = args.compare_mode
     cold_dense_s, _ = run("dense")
-    cold_version1_s, _ = run("version1")
+    cold_comparison_s, _ = run(comparison_mode)
 
-    timings = {"dense": [], "version1": []}
+    timings = {"dense": [], comparison_mode: []}
     action_validation = []
     for repetition in range(args.repetitions):
-        order = ("dense", "version1") if repetition % 2 == 0 else ("version1", "dense")
+        order = (
+            ("dense", comparison_mode)
+            if repetition % 2 == 0
+            else (comparison_mode, "dense")
+        )
         outputs: dict[str, torch.Tensor] = {}
         for mode in order:
             elapsed, action = run(mode)
             timings[mode].append(float(elapsed))
             outputs[mode] = action
-        action_validation.append(_action_metrics(outputs["dense"], outputs["version1"]))
+        action_validation.append(_action_metrics(outputs["dense"], outputs[comparison_mode]))
 
     dense_median = float(statistics.median(timings["dense"]))
-    version1_median = float(statistics.median(timings["version1"]))
+    comparison_median = float(statistics.median(timings[comparison_mode]))
     graph_manager = getattr(model.mot, "_version1_sparse_graph_manager", None)
+    if comparison_mode == "version1":
+        strategy_metadata = {
+            "top_block_count": args.top_block_count,
+            "core_token_count": args.core_token_count,
+            "stable_token_count": args.stable_token_count,
+            "sparse_cuda_graph": args.sparse_cuda_graph,
+            "sparse_graph_validation": graph_validation,
+            "sparse_graph_capture_validation": getattr(graph_manager, "capture_validation", None),
+            "sparse_graph_capture_count": int(getattr(graph_manager, "capture_count", 0)),
+            "sparse_graph_replay_count": int(getattr(graph_manager, "replay_count", 0)),
+            "fixed_tokens_per_future": args.core_token_count + args.stable_token_count,
+            "condition_kv_cache_tokens": 98,
+            "cross_attention_kv_cached": True,
+            "persistent_selected_patch_state": True,
+            "single_pack_per_request": True,
+            "cache_unselected_video_velocity": False,
+            "full_video_restore": False,
+            "sparse_query_tokens": 2 * (args.core_token_count + args.stable_token_count) + 32,
+            "sparse_key_value_tokens": 98 + 2 * (args.core_token_count + args.stable_token_count) + 32,
+            "sparse_total_tokens": 98 + 2 * (args.core_token_count + args.stable_token_count) + 32,
+        }
+    else:
+        toca_probe = FastWAMJointToCaController(
+            model.mot,
+            num_steps=args.num_inference_steps,
+            dense_steps=[0, 4, 9],
+            forced_activation_cycle=3,
+            force_final_dense=True,
+            fresh_ratio=0.25,
+            layer_slope=0.5,
+            age_weight=0.25,
+        )
+        toca_probe.future_positions = torch.arange(196)
+        fresh_counts = [toca_probe.fresh_count(layer) for layer in range(model.mot.num_layers)]
+        strategy_metadata = {
+            "dense_steps": [0, 4, 9],
+            "fresh_ratio": 0.25,
+            "attention_side_cache": "self_attention_plus_text_cross_attention",
+            "cached_attention_query_tokens": 98 + 32,
+            "cached_attention_key_value_tokens": 294 + 32,
+            "future_attention_query_tokens": 0,
+            "future_mlp_refresh_rows": {
+                "min": min(fresh_counts),
+                "max": max(fresh_counts),
+                "mean": statistics.mean(fresh_counts),
+            },
+        }
     result = {
         "schema_version": 2,
         "benchmark_contract": (
@@ -270,40 +337,24 @@ def main() -> None:
         "seed": args.seed,
         "num_inference_steps": args.num_inference_steps,
         "repetitions": args.repetitions,
-        "top_block_count": args.top_block_count,
-        "core_token_count": args.core_token_count,
-        "stable_token_count": args.stable_token_count,
-        "sparse_cuda_graph": args.sparse_cuda_graph,
-        "sparse_graph_validation": graph_validation,
-        "sparse_graph_capture_validation": getattr(graph_manager, "capture_validation", None),
-        "sparse_graph_capture_count": int(getattr(graph_manager, "capture_count", 0)),
-        "sparse_graph_replay_count": int(getattr(graph_manager, "replay_count", 0)),
-        "fixed_tokens_per_future": args.core_token_count + args.stable_token_count,
-        "condition_kv_cache_tokens": 98,
-        "cross_attention_kv_cached": True,
-        "persistent_selected_patch_state": True,
-        "single_pack_per_request": True,
-        "cache_unselected_video_velocity": False,
-        "full_video_restore": False,
-        "sparse_query_tokens": 2 * (args.core_token_count + args.stable_token_count) + 32,
-        "sparse_key_value_tokens": 98 + 2 * (args.core_token_count + args.stable_token_count) + 32,
-        "sparse_total_tokens": 98 + 2 * (args.core_token_count + args.stable_token_count) + 32,
-        "cold_s": {"dense": cold_dense_s, "version1": cold_version1_s},
+        "comparison_mode": comparison_mode,
+        "cold_s": {"dense": cold_dense_s, comparison_mode: cold_comparison_s},
         "warm_s": {
             "dense": {
                 "values": timings["dense"],
                 "median": dense_median,
                 "p90": _percentile(timings["dense"], 0.9),
             },
-            "version1": {
-                "values": timings["version1"],
-                "median": version1_median,
-                "p90": _percentile(timings["version1"], 0.9),
+            comparison_mode: {
+                "values": timings[comparison_mode],
+                "median": comparison_median,
+                "p90": _percentile(timings[comparison_mode], 0.9),
             },
         },
-        "median_speedup_dense_over_version1": dense_median / version1_median,
+        f"median_speedup_dense_over_{comparison_mode}": dense_median / comparison_median,
         "action_validation": action_validation,
     }
+    result.update(strategy_metadata)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2))

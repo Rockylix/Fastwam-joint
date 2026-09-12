@@ -149,6 +149,38 @@ class MoT(nn.Module):
         return _forward(q_cat, k_cat, v_cat)
 
     @staticmethod
+    def _apply_expert_attention_side(
+        block,
+        residual_x: torch.Tensor,
+        mixed_attn_out: torch.Tensor,
+        gate_msa: torch.Tensor,
+        context_payload: Optional[dict],
+    ) -> torch.Tensor:
+        """Apply self-attention and optional text cross-attention residuals."""
+        x = block.gate(residual_x, gate_msa, block.self_attn.o(mixed_attn_out))
+
+        if context_payload is not None:
+            context = context_payload.get("context")
+            if context is not None:
+                context_mask = context_payload.get("mask")
+                if context_mask is not None and context_mask.dim() == 3:
+                    context_mask = context_mask.unsqueeze(1)
+                x = x + block.cross_attn(block.norm3(x), context, ctx_mask=context_mask)
+        return x
+
+    @staticmethod
+    def _apply_expert_mlp_side(
+        block,
+        attention_x: torch.Tensor,
+        shift_mlp: torch.Tensor,
+        scale_mlp: torch.Tensor,
+        gate_mlp: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply the MLP residual to an attention-updated token tensor."""
+        mlp_input = modulate(block.norm2(attention_x), shift_mlp, scale_mlp)
+        return block.gate(attention_x, gate_mlp, block.ffn(mlp_input))
+
+    @staticmethod
     def _apply_expert_post_block(
         block,
         residual_x: torch.Tensor,
@@ -159,19 +191,21 @@ class MoT(nn.Module):
         gate_mlp: torch.Tensor,
         context_payload: Optional[dict],
     ) -> torch.Tensor:
-        x = block.gate(residual_x, gate_msa, block.self_attn.o(mixed_attn_out))
+        x = MoT._apply_expert_attention_side(
+            block,
+            residual_x,
+            mixed_attn_out,
+            gate_msa,
+            context_payload,
+        )
 
-        if context_payload is not None:
-            context = context_payload.get("context")
-            if context is not None:
-                context_mask = context_payload.get("mask")
-                if context_mask is not None and context_mask.dim() == 3:
-                    context_mask = context_mask.unsqueeze(1)
-                x = x + block.cross_attn(block.norm3(x), context, ctx_mask=context_mask)
-
-        mlp_input = modulate(block.norm2(x), shift_mlp, scale_mlp)
-        x = block.gate(x, gate_mlp, block.ffn(mlp_input))
-        return x
+        return MoT._apply_expert_mlp_side(
+            block,
+            x,
+            shift_mlp,
+            scale_mlp,
+            gate_mlp,
+        )
 
     def _apply_version1_sparse_post_block(
         self,
@@ -1040,23 +1074,24 @@ class MoT(nn.Module):
                     "Attention mask query/key length mismatch: "
                     f"mask={tuple(attention_mask.shape)} vs Q/K={(query_seq, key_value_seq)}"
                 )
-            if toca_controller is not None:
-                toca_controller.observe_dense_qk(
-                    layer_idx,
-                    q_cat,
-                    k_cat,
-                    attention_mask,
-                    num_heads=self.num_heads,
-                    video_seq_len=seq_lens[self.expert_order.index("video")],
-                )
-
             with self._nvtx_profile_range(f"B{layer_idx:02d}/attention"):
-                mixed = self._mixed_attention(
-                    q_cat=q_cat,
-                    k_cat=k_cat,
-                    v_cat=v_cat,
-                    attention_mask=attention_mask,
-                )
+                if toca_controller is None:
+                    mixed = self._mixed_attention(
+                        q_cat=q_cat,
+                        k_cat=k_cat,
+                        v_cat=v_cat,
+                        attention_mask=attention_mask,
+                    )
+                else:
+                    mixed = toca_controller.dense_attention(
+                        layer_idx,
+                        q_cat,
+                        k_cat,
+                        v_cat,
+                        attention_mask,
+                        num_heads=self.num_heads,
+                        video_seq_len=seq_lens[self.expert_order.index("video")],
+                    )
             if version1_controller is not None:
                 with self._nvtx_profile_range(f"B{layer_idx:02d}/profile"):
                     version1_controller.observe_dense_block(
@@ -1093,17 +1128,42 @@ class MoT(nn.Module):
                 context_payload = context_all.get(name)
 
                 with self._nvtx_profile_range(f"B{layer_idx:02d}/post_{name}"):
-                    updated_tokens = self._apply_post_with_optional_checkpoint(
-                        block=block,
-                        residual_x=cached_expert["residual_x"],
-                        gate_msa=cached_expert["gate_msa"],
-                        shift_mlp=cached_expert["shift_mlp"],
-                        scale_mlp=cached_expert["scale_mlp"],
-                        gate_mlp=cached_expert["gate_mlp"],
-                        use_gradient_checkpointing=cached_expert["use_gradient_checkpointing"],
-                        mixed_slice=mixed_slice,
-                        context_payload=context_payload,
-                    )
+                    if toca_controller is None:
+                        updated_tokens = self._apply_post_with_optional_checkpoint(
+                            block=block,
+                            residual_x=cached_expert["residual_x"],
+                            gate_msa=cached_expert["gate_msa"],
+                            shift_mlp=cached_expert["shift_mlp"],
+                            scale_mlp=cached_expert["scale_mlp"],
+                            gate_mlp=cached_expert["gate_mlp"],
+                            use_gradient_checkpointing=cached_expert["use_gradient_checkpointing"],
+                            mixed_slice=mixed_slice,
+                            context_payload=context_payload,
+                        )
+                    else:
+                        if self.training or torch.is_grad_enabled():
+                            raise RuntimeError("ToCa module caching is inference-only")
+                        attention_tokens = self._apply_expert_attention_side(
+                            block,
+                            cached_expert["residual_x"],
+                            mixed_slice,
+                            cached_expert["gate_msa"],
+                            context_payload,
+                        )
+                        updated_tokens = self._apply_expert_mlp_side(
+                            block,
+                            attention_tokens,
+                            cached_expert["shift_mlp"],
+                            cached_expert["scale_mlp"],
+                            cached_expert["gate_mlp"],
+                        )
+                        if name == "video":
+                            toca_controller.record_dense_video_layer(
+                                layer_idx,
+                                cached_expert["residual_x"],
+                                attention_tokens,
+                                updated_tokens,
+                            )
 
                 tokens_all[name] = updated_tokens
                 start = end
