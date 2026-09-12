@@ -920,6 +920,13 @@ class MoT(nn.Module):
         context_all: Dict[str, Optional[dict]],
         t_mod_all: Dict[str, torch.Tensor],
     ):
+        c3ache_controller = getattr(self, "c3ache_controller", None)
+        c3ache_inputs = None
+        if c3ache_controller is not None:
+            c3ache_inputs = {name: value for name, value in embeds_all.items()}
+            if c3ache_controller.should_reuse():
+                return c3ache_controller.reuse(c3ache_inputs)
+
         missing = [k for k in self.expert_order if k not in embeds_all]
         if missing:
             raise ValueError(f"Missing expert tokens for {missing}")
@@ -1086,4 +1093,6 @@ class MoT(nn.Module):
         if version1_controller is not None:
             with self._nvtx_profile_range("restore_or_finalize"):
                 tokens_all = version1_controller.complete_mot_forward(tokens_all)
+        if c3ache_controller is not None:
+            c3ache_controller.record(c3ache_inputs, tokens_all)
         return tokens_all

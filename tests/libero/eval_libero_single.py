@@ -46,6 +46,7 @@ from qi.datasets.lerobot.processors.fastwam_processor import FastWAMProcessor
 from qi.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
 from qi.models.wan22.action_future_attention_capture import FastWAMJointAttentionCollector
 from qi.models.wan22.fastwam_joint_version1 import FastWAMJointVersion1Controller
+from qi.models.wan22.fastwam_joint_c3ache import FastWAMJointC3acheController
 from qi.utils.pytorch_utils import set_global_seed
 from qi.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from libero.libero import benchmark
@@ -402,6 +403,10 @@ def _predict_action_chunk(
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     version1_cfg = cfg.EVALUATION.get("version1", None)
     version1_enabled = bool(version1_cfg is not None and version1_cfg.get("enabled", False))
+    c3ache_cfg = cfg.EVALUATION.get("c3ache", None)
+    c3ache_enabled = bool(c3ache_cfg is not None and c3ache_cfg.get("enabled", False))
+    if version1_enabled and c3ache_enabled:
+        raise ValueError("EVALUATION.version1 and EVALUATION.c3ache are mutually exclusive")
     version1_capture_cfg = version1_cfg.get("capture", None) if version1_enabled else None
     version1_capture_enabled = bool(
         version1_capture_cfg is not None and version1_capture_cfg.get("enabled", False)
@@ -549,6 +554,20 @@ def _predict_action_chunk(
                     json.dumps(paired, indent=2) + "\n", encoding="utf-8"
                 )
                 logging.info("Saved FastWAM Joint Version1 capture: %s", chunk_output)
+        elif c3ache_enabled:
+            controller = getattr(model, "_fastwam_c3ache_controller", None)
+            if controller is None:
+                controller = FastWAMJointC3acheController(
+                    model.mot,
+                    num_steps=num_inference_steps,
+                    refresh_period=int(c3ache_cfg.get("refresh_period", 2)),
+                    cached_prefix=int(c3ache_cfg.get("cached_prefix", 5)),
+                )
+                model._fastwam_c3ache_controller = controller
+            controller.begin_chunk(episode=episode_idx, chunk=chunk_idx)
+            with controller:
+                pred = infer_fn(**infer_kwargs)
+            logging.info("C3ache state: %s", controller.stats())
         elif capture_this_chunk:
             if bool(infer_kwargs["expert_cache"]):
                 raise ValueError("EVALUATION.attention_capture requires expert_cache=false.")

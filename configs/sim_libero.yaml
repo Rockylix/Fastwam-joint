@@ -69,6 +69,11 @@ EVALUATION:
       dense_reference_step: 2
       output_dir: ${EVALUATION.output_dir}/version1_capture
 
+  c3ache:
+    enabled: false
+    refresh_period: 2
+    cached_prefix: 5
+
   # Optional external inputs
   dataset_stats_path: null
   device: cuda

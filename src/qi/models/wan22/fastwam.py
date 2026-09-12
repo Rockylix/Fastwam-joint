@@ -1307,6 +1307,11 @@ class FastWAM(torch.nn.Module):
             )
 
         version1_controller = getattr(self.mot, "version1_sparse_controller", None)
+        c3ache_controller = getattr(self.mot, "c3ache_controller", None)
+        if c3ache_controller is not None:
+            if expert_cache_state is not None:
+                raise ValueError("C3ache requires expert_cache=false")
+            c3ache_controller.prepare_forward(expert_cache_step)
         if version1_controller is not None:
             if attention_observer is not None:
                 raise RuntimeError("Version1 sparse inference cannot share the read-only attention observer")
