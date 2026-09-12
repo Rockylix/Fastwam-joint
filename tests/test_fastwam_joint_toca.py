@@ -10,7 +10,9 @@ class _MoT:
 
 
 def test_toca_alternating_schedule_and_layer_budget() -> None:
-    controller = FastWAMJointToCaController(_MoT(), num_steps=10, fresh_ratio=0.25)
+    controller = FastWAMJointToCaController(
+        _MoT(), num_steps=10, dense_steps=[0, 4, 9], fresh_ratio=0.25
+    )
     controller.prepare_forward(step_index=0, video_meta={"tokens_per_frame": 98, "grid_size": (3, 7, 14)})
     controller._ensure_layout(torch.zeros(1, 294, 8))
     assert controller.is_dense_step()
@@ -24,7 +26,7 @@ def test_toca_alternating_schedule_and_layer_budget() -> None:
             video_meta={"tokens_per_frame": 98, "grid_size": (3, 7, 14)},
         )
         observed.append("D" if controller.is_dense_step() else "C")
-    assert observed == ["D", "C", "C", "D", "C", "C", "D", "C", "C", "D"]
+    assert observed == ["D", "C", "C", "C", "D", "C", "C", "C", "C", "D"]
 
 
 def test_toca_context_is_request_scoped() -> None:

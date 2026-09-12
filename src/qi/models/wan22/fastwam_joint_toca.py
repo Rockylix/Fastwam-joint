@@ -23,6 +23,7 @@ class FastWAMJointToCaController:
         mot,
         *,
         num_steps: int,
+        dense_steps: tuple[int, ...] | list[int] | None = None,
         forced_activation_cycle: int = 3,
         force_final_dense: bool = True,
         fresh_ratio: float = 0.25,
@@ -33,6 +34,13 @@ class FastWAMJointToCaController:
             raise ValueError("ToCa requires at least two steps and 0 < fresh_ratio <= 1")
         self.mot = mot
         self.num_steps = int(num_steps)
+        if dense_steps is None:
+            dense_steps = tuple(range(0, self.num_steps, int(forced_activation_cycle)))
+        self.dense_steps = tuple(sorted(set(int(step) for step in dense_steps)))
+        if not self.dense_steps or self.dense_steps[0] != 0:
+            raise ValueError("ToCa dense_steps must include step 0")
+        if any(step < 0 or step >= self.num_steps for step in self.dense_steps):
+            raise ValueError("ToCa dense_steps are outside the denoise schedule")
         self.forced_activation_cycle = int(forced_activation_cycle)
         self.force_final_dense = bool(force_final_dense)
         self.fresh_ratio = float(fresh_ratio)
@@ -75,9 +83,8 @@ class FastWAMJointToCaController:
     def is_dense_step(self) -> bool:
         if self.step is None:
             raise RuntimeError("ToCa has no active denoise step")
-        return (
-            self.step % self.forced_activation_cycle == 0
-            or (self.force_final_dense and self.step == self.num_steps - 1)
+        return self.step in self.dense_steps or (
+            self.force_final_dense and self.step == self.num_steps - 1
         )
 
     def _ensure_layout(self, video: torch.Tensor) -> None:

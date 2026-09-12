@@ -558,6 +558,7 @@ def _predict_action_chunk(
             controller = FastWAMJointToCaController(
                 model.mot,
                 num_steps=num_inference_steps,
+                dense_steps=[int(step) for step in toca_cfg.get("dense_steps", [0, 4, 9])],
                 forced_activation_cycle=int(toca_cfg.get("forced_activation_cycle", 3)),
                 force_final_dense=bool(toca_cfg.get("force_final_dense", True)),
                 fresh_ratio=float(toca_cfg.get("fresh_ratio", 0.25)),
@@ -716,10 +717,9 @@ def run_single_episode(
             )
             _sync_cuda_if_needed(model_device)
             chunk_elapsed = time.perf_counter() - chunk_t0
-            if len(chunk_timings) < 2:
-                chunk_timings.append(float(chunk_elapsed))
-                if len(chunk_timings) == 2:
-                    print(_format_first_chunk_timing(chunk_timings), flush=True)
+            chunk_timings.append(float(chunk_elapsed))
+            if len(chunk_timings) == 2:
+                print(_format_first_chunk_timing(chunk_timings), flush=True)
             if predicted_future_frames is not None:
                 current_replan_idx = action_chunk_idx
                 current_predicted_future_clip = {
@@ -852,13 +852,14 @@ def run_single_task(
         if visualize_future_video:
             results["episode_future_video_psnr"].append(episode_mean_psnr)
 
-        save_rollout_video(
-            video_dir,
-            replay_images,
-            f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
-            success=success,
-            task_description=task_description,
-        )
+        if bool(cfg.EVALUATION.get("save_rollout_video", False)):
+            save_rollout_video(
+                video_dir,
+                replay_images,
+                f"task{cfg.EVALUATION.task_id}_trial{trial_idx}",
+                success=success,
+                task_description=task_description,
+            )
         if visualize_future_video:
             if len(predicted_future_video_clips) == 0:
                 logging.warning(
@@ -897,6 +898,18 @@ def run_single_task(
             results["future_video_psnr_mean"] = float(np.mean(valid_episode_psnr))
     results["first_action_chunk_time_s"] = chunk_timings[0] if len(chunk_timings) >= 1 else None
     results["second_action_chunk_time_s"] = chunk_timings[1] if len(chunk_timings) >= 2 else None
+    results["action_chunk_times_s"] = chunk_timings
+    stable_chunk_timings = chunk_timings[1:]
+    results["stable_action_chunk_count"] = len(stable_chunk_timings)
+    results["stable_action_chunk_mean_s"] = (
+        float(np.mean(stable_chunk_timings)) if stable_chunk_timings else None
+    )
+    results["stable_action_chunk_median_s"] = (
+        float(np.median(stable_chunk_timings)) if stable_chunk_timings else None
+    )
+    results["stable_action_chunk_p90_s"] = (
+        float(np.percentile(stable_chunk_timings, 90)) if stable_chunk_timings else None
+    )
     return results
 
 
