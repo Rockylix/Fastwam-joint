@@ -69,6 +69,12 @@ EVALUATION:
       dense_reference_step: 2
       output_dir: ${EVALUATION.output_dir}/version1_capture
 
+  toca_future:
+    enabled: false
+    fresh_ratio: 0.25
+    layer_slope: 0.5
+    age_weight: 0.25
+
   # Optional external inputs
   dataset_stats_path: null
   device: cuda

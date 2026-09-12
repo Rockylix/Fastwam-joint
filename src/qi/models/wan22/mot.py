@@ -100,6 +100,14 @@ class MoT(nn.Module):
             torch.cuda.nvtx.range_pop()
 
     @staticmethod
+    def _slice_modulation_input(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        return modulate(x, shift, scale)
+
+    @staticmethod
+    def _rope_selected(x: torch.Tensor, freqs: torch.Tensor, num_heads: int) -> torch.Tensor:
+        return rope_apply(x, freqs, num_heads)
+
+    @staticmethod
     def _split_modulation(block, t_mod: torch.Tensor):
         has_seq = len(t_mod.shape) == 4
         chunk_dim = 2 if has_seq else 1
@@ -920,6 +928,12 @@ class MoT(nn.Module):
         context_all: Dict[str, Optional[dict]],
         t_mod_all: Dict[str, torch.Tensor],
     ):
+        toca_controller = getattr(self, "toca_controller", None)
+        if toca_controller is not None and not toca_controller.is_dense_step():
+            return toca_controller.forward_cached(
+                self, embeds_all, attention_mask, freqs_all, context_all, t_mod_all
+            )
+
         missing = [k for k in self.expert_order if k not in embeds_all]
         if missing:
             raise ValueError(f"Missing expert tokens for {missing}")
@@ -967,6 +981,8 @@ class MoT(nn.Module):
         tokens_all = {k: v for k, v in embeds_all.items()}
 
         for layer_idx in range(self.num_layers):
+            if toca_controller is not None:
+                toca_controller.begin_dense_layer(layer_idx, tokens_all)
             q_chunks = []
             k_chunks = []
             v_chunks = []
@@ -1023,6 +1039,15 @@ class MoT(nn.Module):
                 raise ValueError(
                     "Attention mask query/key length mismatch: "
                     f"mask={tuple(attention_mask.shape)} vs Q/K={(query_seq, key_value_seq)}"
+                )
+            if toca_controller is not None:
+                toca_controller.observe_dense_qk(
+                    layer_idx,
+                    q_cat,
+                    k_cat,
+                    attention_mask,
+                    num_heads=self.num_heads,
+                    video_seq_len=seq_lens[self.expert_order.index("video")],
                 )
 
             with self._nvtx_profile_range(f"B{layer_idx:02d}/attention"):
@@ -1082,8 +1107,12 @@ class MoT(nn.Module):
 
                 tokens_all[name] = updated_tokens
                 start = end
+            if toca_controller is not None:
+                toca_controller.finish_dense_layer(layer_idx, tokens_all)
 
         if version1_controller is not None:
             with self._nvtx_profile_range("restore_or_finalize"):
                 tokens_all = version1_controller.complete_mot_forward(tokens_all)
+        if toca_controller is not None:
+            toca_controller.finish_dense_forward(sum(value.shape[1] for value in embeds_all.values()))
         return tokens_all

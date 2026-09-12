@@ -1307,6 +1307,14 @@ class FastWAM(torch.nn.Module):
             )
 
         version1_controller = getattr(self.mot, "version1_sparse_controller", None)
+        toca_controller = getattr(self.mot, "toca_controller", None)
+        if toca_controller is not None:
+            if expert_cache_state is not None:
+                raise ValueError("ToCa-Future requires expert_cache=false")
+            toca_controller.prepare_forward(
+                step_index=expert_cache_step,
+                video_meta=video_pre["meta"],
+            )
         if version1_controller is not None:
             if attention_observer is not None:
                 raise RuntimeError("Version1 sparse inference cannot share the read-only attention observer")
