@@ -174,6 +174,9 @@ class FastWAMJoint(FastWAM):
     ) -> dict[str, Any]:
         self.eval()
         version1_controller = getattr(self.mot, "version1_sparse_controller", None)
+        worldcache_controller = getattr(self, "worldcache_controller", None)
+        if version1_controller is not None and worldcache_controller is not None:
+            raise RuntimeError("Version1 and WorldCache cannot be enabled together")
         if version1_controller is not None:
             version1_controller.enable_persistent_action_only()
 
@@ -296,7 +299,19 @@ class FastWAMJoint(FastWAM):
             timestep_video = step_t_video.unsqueeze(0).to(dtype=video_dtype, device=self.device)
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
 
-            if step_idx == 0 or version1_controller is None:
+            worldcache_hit = (
+                worldcache_controller is not None
+                and not worldcache_controller.is_dense_step(step_idx)
+            )
+            if worldcache_hit:
+                pred_video_posi, pred_action_posi = worldcache_controller.cached_prediction(step_idx)
+                if latents_video is None:
+                    raise RuntimeError("WorldCache requires dense video latent state")
+                latents_video = self.infer_video_scheduler.step(
+                    pred_video_posi, step_delta_video, latents_video
+                )
+                latents_video[:, :, 0:1] = first_frame_latents.clone()
+            elif step_idx == 0 or version1_controller is None:
                 if latents_video is None:
                     raise RuntimeError("Dense video latents were released before Step0")
                 pred_video_posi, pred_action_posi = self._predict_joint_noise(
@@ -311,6 +326,10 @@ class FastWAMJoint(FastWAM):
                     expert_cache_state=action_expert_cache,
                     expert_cache_step=step_idx,
                 )
+                if worldcache_controller is not None:
+                    worldcache_controller.record_dense(
+                        step_idx, pred_video_posi, pred_action_posi
+                    )
                 latents_video = self.infer_video_scheduler.step(
                     pred_video_posi, step_delta_video, latents_video
                 )

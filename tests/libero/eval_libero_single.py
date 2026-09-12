@@ -46,6 +46,7 @@ from qi.datasets.lerobot.processors.fastwam_processor import FastWAMProcessor
 from qi.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
 from qi.models.wan22.action_future_attention_capture import FastWAMJointAttentionCollector
 from qi.models.wan22.fastwam_joint_version1 import FastWAMJointVersion1Controller
+from qi.models.wan22.fastwam_joint_worldcache import FastWAMJointWorldCacheController
 from qi.utils.pytorch_utils import set_global_seed
 from qi.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from libero.libero import benchmark
@@ -402,6 +403,12 @@ def _predict_action_chunk(
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     version1_cfg = cfg.EVALUATION.get("version1", None)
     version1_enabled = bool(version1_cfg is not None and version1_cfg.get("enabled", False))
+    worldcache_cfg = cfg.EVALUATION.get("worldcache", None)
+    worldcache_enabled = bool(
+        worldcache_cfg is not None and worldcache_cfg.get("enabled", False)
+    )
+    if version1_enabled and worldcache_enabled:
+        raise ValueError("EVALUATION.version1 and EVALUATION.worldcache are mutually exclusive")
     version1_capture_cfg = version1_cfg.get("capture", None) if version1_enabled else None
     version1_capture_enabled = bool(
         version1_capture_cfg is not None and version1_capture_cfg.get("enabled", False)
@@ -549,6 +556,23 @@ def _predict_action_chunk(
                     json.dumps(paired, indent=2) + "\n", encoding="utf-8"
                 )
                 logging.info("Saved FastWAM Joint Version1 capture: %s", chunk_output)
+        elif worldcache_enabled:
+            if bool(infer_kwargs["expert_cache"]):
+                raise ValueError("EVALUATION.worldcache requires expert_cache=false")
+            if not hasattr(model, "mot") or not hasattr(model, "infer_action"):
+                raise TypeError("WorldCache requires FastWAMJoint")
+            controller = FastWAMJointWorldCacheController(
+                model,
+                num_steps=num_inference_steps,
+                dense_prefix=int(worldcache_cfg.get("dense_prefix", 3)),
+                dense_tail=int(worldcache_cfg.get("dense_tail", 1)),
+                stable_quantile=float(worldcache_cfg.get("stable_quantile", 0.30)),
+                chaotic_quantile=float(worldcache_cfg.get("chaotic_quantile", 0.70)),
+                chaotic_smoothing=float(worldcache_cfg.get("chaotic_smoothing", 0.5)),
+            )
+            with controller:
+                pred = infer_fn(**infer_kwargs)
+            logging.info("WorldCache schedule: %s", controller.stats())
         elif capture_this_chunk:
             if bool(infer_kwargs["expert_cache"]):
                 raise ValueError("EVALUATION.attention_capture requires expert_cache=false.")

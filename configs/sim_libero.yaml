@@ -69,6 +69,15 @@ EVALUATION:
       dense_reference_step: 2
       output_dir: ${EVALUATION.output_dir}/version1_capture
 
+  # WorldCache-Future/Action: D,D,D,C,C,C,C,C,C,D for ten denoise steps.
+  worldcache:
+    enabled: false
+    dense_prefix: 3
+    dense_tail: 1
+    stable_quantile: 0.30
+    chaotic_quantile: 0.70
+    chaotic_smoothing: 0.5
+
   # Optional external inputs
   dataset_stats_path: null
   device: cuda
