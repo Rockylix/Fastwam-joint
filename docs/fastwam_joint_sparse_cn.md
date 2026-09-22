@@ -1,6 +1,6 @@
 # FastWAMJoint 当前稀疏推理配置
 
-更新：2026-09-11。分支：`version/version1-persistent-opt`；远端：`git@github.com:Rockylix/Fastwam-joint.git`。
+更新：2026-09-22。分支：`version/asi-k56`；远端：`git@github.com:Rockylix/Fastwam-joint.git`。
 
 本文保存当前源码配置与启动方式，不重新报告成功率/加速比，不上传环境、权重、仿真视频或原始 profile 数据。稀疏实现基于已提交的 Step0 cross-attention KV 复用与融合 attention profile，并补齐现有整栈 compile / CUDA Graph 开关接线。
 
@@ -13,7 +13,7 @@
 | `EVALUATION.version1.enabled` | 默认 false；稀疏运行显式设为 true |
 | `top_block_count` | 6，从 Step0 的 B0–B29 选取 |
 | `core_token_count` | 每个 future latent 19 |
-| `stable_token_count` | 两个 future latent 共用 12 个空间位置 |
+| `stable_token_count` | 两个 future latent 共用 37 个空间位置；Core19+Stable37=K56 |
 | `stable_cv_penalty` | 1.0 |
 | `velocity_cache` | true，作用边界见下文 |
 | `version1.torch_compile` | true，仅编译 Step1–N 的 B0–B29 稀疏整栈 |
@@ -27,18 +27,20 @@
 
 默认 `seed=42`，`replan_steps=10`，action horizon=32。具体实验可以覆盖，但比较时必须同步记录。
 
-注意：底层 `build_fastwam_joint_version1_plan()` 的独立函数默认 Stable=25（K44，历史测试覆盖它）；实际 controller/evaluator/benchmark 显式传 Stable=12，所以当前运行值是 **K31**。不要仅看函数默认参数判断部署预算。
+本分支将 plan、controller 和 evaluator 配置统一固定为 **Core19+Stable37=K56**。命令行仍可显式覆盖预算；比较时必须记录实际 summary，不能只看分支名。
 
 ## 2. Profile 与 token 选择
 
 当前输入有 L0 condition + L1/L2 两个 future latent；每帧 token grid 为 `7×14=98`。Dense joint token 为 `3×98+32=326`。
 
-Step0 全量执行 30 个 block，保存 shape=`[30,2,98]` 的 action 对齐 raw attention probability：
+Step0 全量执行 30 个 block，保存 shape=`[30,2,98]` 的 action 对齐、动作加权 raw attention probability：
 
-- L1 使用预测 action queries 0–15 的均值；L2 使用 16–31 的均值。
+- L1 使用预测 action queries 0–15；L2 使用 16–31。各自按局部动作序号分成四组，每组 4 个动作。
+- 四组总权重为 `[1/6,1/3,1/3,1/6]`，即局部动作 0–3、12–15 每个权重 `1/24`，4–11 每个权重 `1/12`；每帧 16 个权重合计 1。
 - 对 24 个 attention heads 求均值；softmax 分母包含所有可见 key。
-- 这是每组 16 个 action 的等权聚合，**不是 Edge 的四动作 [1/6,1/3,1/3,1/6] 加权**。
+- 加权发生在 softmax 后的 profile 汇总，不修改 attention logits、attention 输出或预测 action 的数值缩放；也不在动作汇总前对各 action 的 future 空间单独归一化。
 - 主路径复用真实 attention 的 LSE 做融合评分；fallback 会在 summary 中记录，不应混同计时。
+- 融合与 fallback 使用同一权重策略 `aligned16-group4-middle2x`；summary schema=3 记录完整权重和策略后缀，区分历史等权实验。历史成功率和加速比不能作为此加权版本的结果。
 
 设 profile 为 `U[l,f,p]`，计算：
 
@@ -51,7 +53,7 @@ Q[l] = R[l] * (1 - H[l])
 
 按 Q 取 Top6 block，并按这些 block 的 Q 归一化加权原始 U。L1/L2 各取 Top19 得到各自 Core。
 
-Stable 使用全部 B0–B29 按 Q 加权得到两个 future latent 的 score，随后按跨帧 `mean/(1+CV)` 排序；排除两帧 Core 的并集后取 Top12，同一张 Stable mask 用于两帧。合并时 Core/Stable 互斥，严格每帧 31 个 token。
+Stable 使用全部 B0–B29 按 Q 加权得到两个 future latent 的 score，随后按跨帧 `mean/(1+CV)` 排序；排除两帧 Core 的并集后取 Top37，同一张 Stable mask 用于两帧。合并时 Core/Stable 互斥，严格每帧 56 个 token。
 
 mask 在一个 chunk 的所有后续 step/block 固定；下一个 chunk 重新 profile/选 mask，不沿用旧 chunk 的 mask。两帧的 Core 可以不同；Stable 空间位置相同。
 
@@ -60,9 +62,9 @@ mask 在一个 chunk 的所有后续 step/block 固定；下一个 chunk 重新 
 | 路径 | Query / FFN 行数 | Self-attention K/V 行数 |
 |---|---:|---:|
 | Step0 Dense | 326 | 326 |
-| Step1–9 Sparse | 2×31+32 = 94 | 98 cached L0 + 94 = 192 |
+| Step1–9 Sparse | 2×56+32 = 144 | 98 cached L0 + 144 = 242 |
 
-未来 token 保留 31/98=31.63%，每帧少算 67，共少算 134 个 future token。94/326 是有效 query 比例；192/326 是 self-attention K/V 比例，不能直接当整块 FLOPs 比例，因为还包含不同宽度的 video/action expert、cross-attention、profile 和调度开销。
+未来 token 保留 56/98=57.14%，每帧少算 42，共少算 84 个 future token。144/326 是有效 query 比例；242/326 是 self-attention K/V 比例，不能直接当整块 FLOPs 比例，因为还包含不同宽度的 video/action expert、cross-attention、profile 和调度开销。
 
 条件 L0 不再执行后续稀疏 query/FFN，而是提供 Step0 的逐层 condition K/V。文本 cross-attention K/V 也在 Step0 按层、按 expert 保存并复用。保持原始位置编码、mask 与选中位置索引，不重新编号 token。
 
@@ -80,7 +82,7 @@ Step0 不进入 compile/graph；后续 compile 边界是完整 B0–B29 稀疏�
 新机器空目录：
 
 ```bash
-git clone --branch version/version1-persistent-opt git@github.com:Rockylix/Fastwam-joint.git /root/qi
+git clone --branch version/asi-k56 git@github.com:Rockylix/Fastwam-joint.git /root/qi
 cd /root/qi
 git submodule update --init --recursive tests/third_party/LIBERO
 ```
@@ -103,11 +105,11 @@ python tests/libero/eval_libero_single.py \
   EVALUATION.replan_steps=10 EVALUATION.text_cfg_scale=1.0 \
   EVALUATION.expert_cache=false EVALUATION.cuda_graph=false EVALUATION.torch_compile=false \
   EVALUATION.version1.enabled=true EVALUATION.version1.top_block_count=6 \
-  EVALUATION.version1.core_token_count=19 EVALUATION.version1.stable_token_count=12 \
+  EVALUATION.version1.core_token_count=19 EVALUATION.version1.stable_token_count=37 \
   EVALUATION.version1.stable_cv_penalty=1.0 EVALUATION.version1.velocity_cache=true \
   EVALUATION.version1.torch_compile=true EVALUATION.version1.cuda_graph=true \
   EVALUATION.version1.capture.enabled=false EVALUATION.visualize_future_video=false \
-  EVALUATION.output_dir=/root/qi/evaluate_results/joint_k31_smoke_new_server
+  EVALUATION.output_dir=/root/qi/evaluate_results/joint_k56_smoke
 ```
 
 Dense 对照：同一任务/seed/权重/参数，仅将 `EVALUATION.version1.enabled=false`，保持两个外层 compile/graph=false，并换新输出目录。开启预测视频时，会改变上节的执行路径；不要用视频运行时间比较 action-only 加速。
@@ -119,12 +121,12 @@ python tests/libero/benchmark_fastwam_joint_version1.py \
   --checkpoint "$QI_JOINT_CKPT" --dataset-stats "$QI_JOINT_STATS" \
   --task-suite libero_spatial --task-id 0 --seed 42 \
   --num-inference-steps 10 --top-block-count 6 \
-  --core-token-count 19 --stable-token-count 12 --stable-cv-penalty 1.0 \
+  --core-token-count 19 --stable-token-count 37 --stable-cv-penalty 1.0 \
   --sparse-torch-compile --sparse-cuda-graph --validate-sparse-graph \
-  --repetitions 7 --output /root/qi/evaluate_results/joint_k31_timing_new_server.json
+  --repetitions 7 --output /root/qi/evaluate_results/joint_k56_timing.json
 ```
 
-本次没有执行以上 GPU/仿真命令，不提供新性能或成功率数字。首次编译/capture 耗时必须与稳定 chunk 的 mean/median/P90 分开。
+固定输入、预热后的配对测速记录为：Dense median 0.427347 s，K56 median 0.215147 s，P90 0.215572 s，相对 Dense 为 1.986x。该数字只代表单 chunk 性能，不代表闭环成功率；首次编译/capture 耗时必须与稳定 chunk 的 mean/median/P90 分开。
 
 ## 5. 本次验证与提交范围
 
@@ -135,6 +137,6 @@ python -m pytest --noconftest -c /dev/null -p no:cacheprovider -q \
   tests/test_fastwam_joint_version1.py tests/test_fastwam_step0_profile.py
 ```
 
-结果：**9 passed，2 skipped**（CUDA Graph 与融合 profile 的 GPU 测试）。这是 CPU contract 检查，不是新的 GPU 正确性/性能验证。
+结果：**14 passed，2 skipped**（CUDA Graph 与融合 profile 的 GPU 测试）。这是 CPU contract 检查，不是新的 GPU 正确性/性能验证。
 
 提交包含当前稀疏 controller、整栈编译/Graph 调度、LIBERO 配置及评测/benchmark 参数接线和本文。工作区中另有 INT8 quantize 内核改动、LIBERO 子模块 URL 改动、RoboTwin 本地文件和运行日志；均不属于本次稀疏发布，保持原样不提交。未合并/覆盖远端 main。

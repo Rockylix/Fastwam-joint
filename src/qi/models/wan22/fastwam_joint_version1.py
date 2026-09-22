@@ -12,7 +12,12 @@ import torch
 import torch.nn.functional as F
 
 from .wan_video_dit import sinusoidal_embedding_1d
-from .fastwam_step0_profile import aligned_action_future_profile_from_lse
+from .fastwam_step0_profile import (
+    ACTION_WEIGHTING,
+    ACTION_WEIGHTS,
+    aligned_action_future_profile_from_lse,
+    weighted_aligned_action_future_profile,
+)
 
 
 EPS = 1e-12
@@ -59,7 +64,7 @@ def build_fastwam_joint_version1_plan(
     *,
     top_block_count: int = 6,
     core_token_count: int = 19,
-    stable_token_count: int = 25,
+    stable_token_count: int = 37,
     stable_cv_penalty: float = 1.0,
 ) -> FastWAMJointVersion1Plan:
     """Build the global B0-B29 fixed Core+Stable execution plan.
@@ -162,7 +167,7 @@ class FastWAMJointVersion1Controller:
         num_steps: int,
         top_block_count: int = 6,
         core_token_count: int = 19,
-        stable_token_count: int = 12,
+        stable_token_count: int = 37,
         stable_cv_penalty: float = 1.0,
         velocity_cache: bool = True,
         torch_compile: bool = True,
@@ -472,12 +477,7 @@ class FastWAMJointVersion1Controller:
             probability = torch.softmax(logits, dim=-1)
             future = probability[..., 98:294].reshape(1, int(num_heads), 32, 2, 98)
             head_mean = future.mean(dim=1)[0]
-            aligned = torch.stack(
-                [
-                    head_mean[0:16, 0].mean(dim=0),
-                    head_mean[16:32, 1].mean(dim=0),
-                ]
-            )
+            aligned = weighted_aligned_action_future_profile(head_mean)
         self._step0_profiles[block] = aligned.detach()
 
     def prepend_condition_kv(
@@ -842,19 +842,22 @@ class FastWAMJointVersion1Controller:
         sparse_key_value_tokens = 98 + sparse_query_tokens
         graph_manager = getattr(self.mot, "_version1_sparse_graph_manager", None)
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "strategy_family": STRATEGY_FAMILY,
             "strategy_version": (
                 "fastwam-joint-version1-global-b0-b29-"
                 f"core{self.core_token_count}-stable{self.stable_token_count}-"
-                f"k{self.core_token_count + self.stable_token_count}"
+                f"k{self.core_token_count + self.stable_token_count}-{ACTION_WEIGHTING}"
             ),
             "profile_step": 0,
             "profile_blocks": list(range(30)),
             "top_block_selection_scope": "global_B0_B29",
             "selected_blocks_ranked": selected,
             "action_alignment": {"L1": [0, 16], "L2": [16, 32]},
-            "selection_score": "raw complete-softmax attention probability",
+            "action_weighting": ACTION_WEIGHTING,
+            "action_weights_per_future": list(ACTION_WEIGHTS),
+            "action_weighting_scope": "Step0 profile aggregation only; not action outputs or attention logits",
+            "selection_score": "action-weighted raw complete-softmax attention probability",
             "visualization_score": "per-future-latent spatial normalization",
             "core_tokens_per_future": self.core_token_count,
             "stable_tokens_shared": self.stable_token_count,

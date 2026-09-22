@@ -461,7 +461,7 @@ def _predict_action_chunk(
                 num_steps=num_inference_steps,
                 top_block_count=int(version1_cfg.get("top_block_count", 6)),
                 core_token_count=int(version1_cfg.get("core_token_count", 19)),
-                stable_token_count=int(version1_cfg.get("stable_token_count", 12)),
+                stable_token_count=int(version1_cfg.get("stable_token_count", 37)),
                 stable_cv_penalty=float(version1_cfg.get("stable_cv_penalty", 1.0)),
                 velocity_cache=bool(version1_cfg.get("velocity_cache", True)),
                 torch_compile=bool(version1_cfg.get("torch_compile", True)),

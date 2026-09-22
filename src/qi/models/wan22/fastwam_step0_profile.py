@@ -4,6 +4,25 @@ import math
 
 import torch
 
+# Per-latent local action groups: 0:4, 4:8, 8:12, 12:16.
+ACTION_WEIGHTING = "aligned16-group4-middle2x"
+ACTION_WEIGHT_NUMERATORS = (1,) * 4 + (2,) * 8 + (1,) * 4
+ACTION_WEIGHT_DENOMINATOR = sum(ACTION_WEIGHT_NUMERATORS)
+ACTION_WEIGHTS = tuple(w / ACTION_WEIGHT_DENOMINATOR for w in ACTION_WEIGHT_NUMERATORS)
+
+
+def weighted_aligned_action_future_profile(head_mean: torch.Tensor) -> torch.Tensor:
+    """Weight already-softmaxed, head-averaged [32,2,98] attention.
+
+    Preserve complete-softmax mass; spatial normalization belongs downstream.
+    L1 uses actions 0:16, L2 uses 16:32, with identical local weights.
+    """
+    if tuple(head_mean.shape) != (32, 2, 98):
+        raise ValueError(f"Expected head-mean attention [32,2,98], got {tuple(head_mean.shape)}")
+    weights = head_mean.new_tensor(ACTION_WEIGHT_NUMERATORS).view(16, 1)
+    aligned = torch.stack((head_mean[:16, 0], head_mean[16:, 1]))
+    return (aligned * weights).sum(dim=1) / ACTION_WEIGHT_DENOMINATOR
+
 try:
     import triton
     import triton.language as tl
@@ -36,6 +55,7 @@ if triton is not None:
         spatial = spatial_block * BLOCK_N + spatial_local
         valid_spatial = spatial < 98
         actions = tl.arange(0, 16)
+        action_weights = tl.where((actions >= 4) & (actions < 12), 2.0, 1.0)
         dims = tl.arange(0, HEAD_DIM)
         accumulated = tl.zeros((BLOCK_N,), tl.float32)
         for head_offset in range(HEADS_PER_GROUP):
@@ -51,7 +71,9 @@ if triton is not None:
             logits = tl.dot(q, k) * scale
             lse_offsets = head * lse_stride_h + q_token * lse_stride_s
             logsumexp = tl.load(lse_ptr + lse_offsets)
-            accumulated += tl.sum(tl.exp(logits - logsumexp[:, None]), axis=0)
+            accumulated += tl.sum(
+                tl.exp(logits - logsumexp[:, None]) * action_weights[:, None], axis=0
+            )
         partial_offset = (
             (latent * 7 + spatial_block) * 6 + head_group
         ) * BLOCK_N + spatial_local
@@ -61,6 +83,7 @@ if triton is not None:
     def _aligned_profile_reduce_kernel(
         partial_ptr,
         output_ptr,
+        ACTION_WEIGHT_SUM: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
         latent = tl.program_id(0)
@@ -76,7 +99,7 @@ if triton is not None:
             total += tl.load(partial_ptr + offset, mask=valid, other=0.0)
         tl.store(
             output_ptr + latent * 98 + spatial,
-            total / (24.0 * 16.0),
+            total / (24.0 * ACTION_WEIGHT_SUM),
             mask=valid,
         )
 
@@ -89,7 +112,7 @@ def aligned_action_future_profile_from_lse(
     partial_workspace: torch.Tensor,
     output: torch.Tensor,
 ) -> torch.Tensor:
-    """Reduce aligned Action-to-future mass using the main attention LSE."""
+    """Reduce action-weighted aligned future mass using the main attention LSE."""
     if triton is None:
         raise RuntimeError("Triton is unavailable")
     if not q_cat.is_cuda or not k_cat.is_cuda or not attention_logsumexp.is_cuda:
@@ -134,6 +157,7 @@ def aligned_action_future_profile_from_lse(
     _aligned_profile_reduce_kernel[(2, 7)](
         partial_workspace,
         output,
+        ACTION_WEIGHT_SUM=ACTION_WEIGHT_DENOMINATOR,
         BLOCK_N=16,
         num_warps=4,
     )

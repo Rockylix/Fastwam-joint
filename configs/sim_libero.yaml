@@ -53,12 +53,13 @@ EVALUATION:
     selected_blocks: null
 
   # Opt-in FastWAM Joint port of Cosmos3 Edge Version1. Step 0 profiles all
-  # B0-B29; steps 1-N use one fixed Core19+Stable12 mask per future latent.
+  # B0-B29; steps 1-N use one fixed Core19+Stable37 (K56) mask per future latent.
+  # Profile: each aligned 16-action group uses [1x4, 2x8, 1x4]/24 weights.
   version1:
     enabled: false
     top_block_count: 6
     core_token_count: 19
-    stable_token_count: 12
+    stable_token_count: 37
     stable_cv_penalty: 1.0
     velocity_cache: true
     torch_compile: true

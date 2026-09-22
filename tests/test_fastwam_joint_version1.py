@@ -21,18 +21,32 @@ def _profiles() -> torch.Tensor:
     return raw
 
 
-def test_global_b0_b29_plan_selects_top6_and_fixed_k44() -> None:
+def test_global_b0_b29_plan_selects_top6_and_fixed_k56() -> None:
     plan = build_fastwam_joint_version1_plan(_profiles())
 
     assert plan.selected_blocks_ranked.tolist() == [29, 28, 27, 26, 25, 24]
     assert plan.core_masks.sum(dim=-1).tolist() == [19, 19]
-    assert int(plan.stable_mask.sum()) == 25
-    assert plan.fixed_masks.sum(dim=-1).tolist() == [44, 44]
+    assert int(plan.stable_mask.sum()) == 37
+    assert plan.fixed_masks.sum(dim=-1).tolist() == [56, 56]
     assert not bool((plan.core_masks & plan.stable_mask.unsqueeze(0)).any())
     torch.testing.assert_close(
         plan.spatial_profiles.sum(dim=-1),
         torch.ones((30, 2), dtype=torch.float32),
     )
+
+
+def test_summary_records_action_weighting_and_k56_budget() -> None:
+    controller = FastWAMJointVersion1Controller(mot=SimpleNamespace(num_layers=30), num_steps=10)
+    controller.plan = build_fastwam_joint_version1_plan(_profiles())
+    summary = controller.summary()
+    assert summary["schema_version"] == 3
+    assert summary["action_weighting"] == "aligned16-group4-middle2x"
+    assert summary["strategy_version"].endswith("-aligned16-group4-middle2x")
+    assert summary["action_weights_per_future"] == [1/24] * 4 + [1/12] * 8 + [1/24] * 4
+    assert sum(summary["action_weights_per_future"]) == pytest.approx(1)
+    assert summary["fixed_tokens_per_future"] == 56
+    assert summary["profile_blocks"] == list(range(30))
+    assert summary["action_alignment"] == {"L1": [0, 16], "L2": [16, 32]}
 
 
 def test_stable12_sparse_pack_is_q94_kv192_and_restores_full_video_hidden() -> None:

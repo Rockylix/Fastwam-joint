@@ -72,7 +72,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--top-block-count", type=int, default=6)
     parser.add_argument("--core-token-count", type=int, default=19)
-    parser.add_argument("--stable-token-count", type=int, default=12)
+    parser.add_argument("--stable-token-count", type=int, default=37)
     parser.add_argument("--stable-cv-penalty", type=float, default=1.0)
     parser.add_argument("--sparse-torch-compile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--sparse-cuda-graph", action=argparse.BooleanOptionalAction, default=True)
